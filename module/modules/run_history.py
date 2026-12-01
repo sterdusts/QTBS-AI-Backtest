@@ -13,6 +13,7 @@ import json
 import math
 import numbers
 import os
+import time
 
 from module.modules.file_naming import build_timestamped_filename
 
@@ -28,6 +29,22 @@ RUN_RECORD_VERSION = "run_v3"
 # 历史留档只为重渲仪表盘，故按显示需要封顶——仪表盘列表本就只展示前 300 条。
 _MAX_STORED_TRADES = 500
 _MAX_STORED_EQUITY = 600
+# 新界面的报告图要按时间框选区间：另存一份带时间戳、点数更多的权益序列（可选字段）
+_MAX_STORED_EQUITY_SERIES = 4000
+
+# run_v3 之后新增的【可选】字段（新界面写入，旧记录没有，读取方一律按缺省处理）：
+#   thread_id / thread_title  会话归属（同一策略的多个版本）
+#   turn_text                 用户这一轮说的话（prompt 是交给生成器的完整描述）
+#   rules                     用户确认过的结构化规则
+#   review                    AI 审查结果 {match_score, match_summary, behavior}
+#   robustness_report         结构化稳健性报告（robustness 仍保留文字版）
+#   equity_series             [[unix秒, 权益], ...]，最多 _MAX_STORED_EQUITY_SERIES 点
+#   bh_return_pct             同区间买入持有收益 %（多标的为等权平均）
+#   robustness_pending        True = 回测已落档、稳健性还在后台计算（算完原地重写为 False）
+OPTIONAL_RECORD_FIELDS = (
+    "thread_id", "thread_title", "turn_text", "rules", "review",
+    "robustness_report", "equity_series", "bh_return_pct", "robustness_pending",
+)
 
 
 def _downsample(seq, max_points):
@@ -63,6 +80,7 @@ def _json_safe(obj):
 def build_run_record(
     *, prompt, strategy_code, market, params, metrics, chart_file, timestamp_utc,
     summary="", trades=None, equity=None, robustness="", robustness_chart=None,
+    extra=None,
 ):
     """组装一条自包含历史记录（纯数据，不落盘）。params/metrics 为 JSON-able dict。
 
@@ -71,8 +89,11 @@ def build_run_record(
     带语言标签的回测摘要原文（给人直接阅读），两者都存。
 
     trades / equity 用于历史查看器原样重渲可视化仪表盘（成交+订单卡片列表 +
-    权益缩略曲线）：成交封顶 _MAX_STORED_TRADES，权益降采样到 _MAX_STORED_EQUITY。"""
-    return {
+    权益缩略曲线）：成交封顶 _MAX_STORED_TRADES，权益降采样到 _MAX_STORED_EQUITY。
+
+    extra：新界面的可选字段（见 OPTIONAL_RECORD_FIELDS），白名单外的键忽略；
+    equity_series 会降采样到 _MAX_STORED_EQUITY_SERIES 点。"""
+    record = {
         "record_version": RUN_RECORD_VERSION,
         "timestamp_utc": timestamp_utc,
         "prompt": prompt or "",          # 直接粘贴代码回测时可能为空
@@ -87,17 +108,50 @@ def build_run_record(
         "robustness": robustness or "",      # 稳健性分析文字报告（与回测同批，重渲历史用）
         "robustness_chart": robustness_chart,  # 稳健性一页图 HTML 路径（按需打开）
     }
+    for key, value in (extra or {}).items():
+        if key not in OPTIONAL_RECORD_FIELDS or value is None:
+            continue
+        if key == "equity_series":
+            value = _downsample(value, _MAX_STORED_EQUITY_SERIES)
+        record[key] = value
+    return record
 
 
-def save_run_record(record: dict, output_dir: str = RUN_HISTORY_DIR) -> str:
-    """把一条记录写成 Past_data/runs/run_<UTC时间戳>_<随机后缀>.json，返回路径。"""
-    os.makedirs(output_dir, exist_ok=True)
-    file_path = os.path.join(output_dir, build_timestamped_filename("run", ".json"))
-    with open(file_path, "w", encoding="utf-8") as f:
+def save_run_record(record: dict, output_dir: str = RUN_HISTORY_DIR, file_path: str | None = None) -> str:
+    """把一条记录写成 Past_data/runs/run_<UTC时间戳>_<随机后缀>.json，返回路径。
+
+    file_path 给定时原地重写该文件（新界面先落回测结果、稳健性算完再补写同一条记录）。
+    先写临时文件再原子替换，读方永远看不到半截 JSON。"""
+    if file_path is None:
+        os.makedirs(output_dir, exist_ok=True)
+        file_path = os.path.join(output_dir, build_timestamped_filename("run", ".json"))
+    tmp_path = file_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         # _json_safe 已把 inf/NaN 归一为 null，故 allow_nan=False 永不抛、且保证产出
         # 严格合法 JSON（默认 allow_nan=True 会写出非法的 Infinity/NaN 字面量）
         json.dump(_json_safe(record), f, ensure_ascii=False, indent=2, default=str, allow_nan=False)
+    _replace_with_retry(tmp_path, file_path)
     return file_path
+
+
+def _replace_with_retry(src: str, dst: str, budget: float = 10.0) -> None:
+    """Windows 上目标文件正被别的句柄读着时 os.replace 会抛 PermissionError（共享冲突），
+    读方都是短暂打开，退避重试即可；预算耗尽仍失败则删掉临时文件并抛出。"""
+    delay, waited = 0.05, 0.0
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if waited >= budget:
+                try:
+                    os.remove(src)
+                except OSError:
+                    pass
+                raise
+            time.sleep(delay)
+            waited += delay
+            delay = min(delay * 2, 0.5)
 
 
 def list_run_records(output_dir: str = RUN_HISTORY_DIR) -> list:

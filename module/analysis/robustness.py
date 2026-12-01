@@ -20,6 +20,9 @@
 """
 
 import math
+import os
+import random
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
 from module.modules.Load_real_kline import DEFAULT_FUNDING_DIR
 from module.modules.data_panel import DEFAULT_DATA_DIR
@@ -92,6 +95,114 @@ def _run_window(prepared, engine_params, start_bar, end_bar, min_klines, funding
     }
 
 
+# =========================================================
+# 窗口执行器：串行（默认，行为与旧版一致）或多进程并行；可报进度、可中途停止
+# =========================================================
+
+class RobustnessCancelled(Exception):
+    """调用方通过 should_stop 要求中止（例如用户在界面上点了停止）。"""
+
+
+# 多进程 worker 端状态：prepared 等大对象经 initializer 每个进程只传一次，任务只传窗口与参数
+_WORKER_STATE: dict = {}
+
+
+def _pool_init(prepared, engine_params, min_klines, funding_dir):
+    _WORKER_STATE.update(prepared=prepared, engine_params=engine_params,
+                         min_klines=min_klines, funding_dir=funding_dir)
+
+
+def _pool_run(task):
+    start, end, strategy_params = task
+    w = _WORKER_STATE
+    return _run_window(w["prepared"], w["engine_params"], start, end, w["min_klines"],
+                       w["funding_dir"], strategy_params=strategy_params)
+
+
+def suggest_workers(prepared, *, memory_budget_bytes=2_500_000_000, max_workers=32):
+    """按 CPU 与数据体积给出并行进程数：每个进程各持一份 prepared，数据越大进程越少。"""
+    frames = list(prepared["data"].values()) if prepared["route_version"] == 2 else [prepared["df"]]
+    size = sum(int(df.memory_usage(deep=True).sum()) for df in frames) or 1
+    cpu = max(1, (os.cpu_count() or 2) - 2)
+    return int(max(1, min(cpu, max_workers, memory_budget_bytes // (size * 2))))
+
+
+class WindowRunner:
+    """按 [start, end) + strategy_params 批量跑窗口，结果顺序与任务顺序一致（并行也确定）。
+
+    workers<=1 ⇒ 串行；否则批次够大（≥ min_parallel）时才起进程池（进程启动有开销）。
+    progress(done, total) 每完成一个窗口回调一次；should_stop() 为真 ⇒ 抛 RobustnessCancelled。
+    """
+
+    def __init__(self, prepared, engine_params, min_klines, funding_dir, *,
+                 workers=1, progress=None, should_stop=None, total=None, min_parallel=8):
+        self.prepared, self.engine_params = prepared, engine_params
+        self.min_klines, self.funding_dir = min_klines, funding_dir
+        self.workers = max(1, int(workers or 1))
+        self.progress, self.should_stop = progress, should_stop
+        self.total, self.done = total, 0
+        self.min_parallel = min_parallel
+        self._pool = None
+
+    def _check_stop(self):
+        if self.should_stop is not None and self.should_stop():
+            raise RobustnessCancelled()
+
+    def _tick(self):
+        self.done += 1
+        if self.progress is not None:
+            self.progress(self.done, self.total)
+
+    def run(self, tasks):
+        tasks = list(tasks)
+        self._check_stop()
+        if self.workers <= 1 or len(tasks) < self.min_parallel:
+            out = []
+            for start, end, params in tasks:
+                self._check_stop()
+                out.append(_run_window(self.prepared, self.engine_params, start, end,
+                                       self.min_klines, self.funding_dir, strategy_params=params))
+                self._tick()
+            return out
+        if self._pool is None:
+            self._pool = ProcessPoolExecutor(
+                max_workers=self.workers, initializer=_pool_init,
+                initargs=(self.prepared, self.engine_params, self.min_klines, self.funding_dir))
+        futures = [self._pool.submit(_pool_run, t) for t in tasks]
+        index = {f: i for i, f in enumerate(futures)}
+        results = [None] * len(futures)
+        pending = set(futures)
+        try:
+            while pending:
+                finished, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                for f in finished:
+                    results[index[f]] = f.result()   # 窗口内异常原样抛出（与串行一致）
+                    self._tick()
+                self._check_stop()
+        except BaseException:
+            for f in pending:
+                f.cancel()
+            raise
+        return results
+
+    def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+
+
+def _serial_runner(prepared, engine_params, min_klines, funding_dir):
+    return WindowRunner(prepared, engine_params, min_klines, funding_dir)
+
+
+def _sample_combos(combos, max_combos, seed=20240601):
+    """组合数超上限时按固定种子无放回抽样（保持原顺序，结果可复现）。"""
+    if not max_combos or len(combos) <= max_combos:
+        return combos, False
+    idx = sorted(random.Random(seed).sample(range(len(combos)), max_combos))
+    return [combos[i] for i in idx], True
+
+
 def _cartesian(param_grid):
     """{名:[值,...]} → [{名:值,...}, ...] 全笛卡尔积，键序/值序确定（无 Date/random，可复现）。"""
     combos = [{}]
@@ -138,7 +249,7 @@ def split_in_out_sample(
     strategy_code, ui_symbol, timeframe, start_str, end_str,
     engine_params=None, split_ratio=0.7, *,
     min_klines=30, prepared=None,
-    data_dir=DEFAULT_DATA_DIR, funding_dir=DEFAULT_FUNDING_DIR,
+    data_dir=DEFAULT_DATA_DIR, funding_dir=DEFAULT_FUNDING_DIR, _runner=None,
 ):
     """样本内/样本外切分：按 K 线根数在全窗 t*=int(n*split_ratio) 处切两段，同一策略
     各跑一次，比退化。split_ratio 为 IS 占比。prepared 可注入（测试/复用已加载数据）。"""
@@ -153,8 +264,8 @@ def split_in_out_sample(
     if t <= 0 or t >= n:
         raise ValueError(f"切分点无效：n={n}, t={t}（窗口太短或 split_ratio 过极端）")
 
-    is_window = _run_window(prepared, engine_params, 0, t, min_klines, funding_dir)
-    oos_window = _run_window(prepared, engine_params, t, n, min_klines, funding_dir)
+    runner = _runner or _serial_runner(prepared, engine_params, min_klines, funding_dir)
+    is_window, oos_window = runner.run([(0, t, None), (t, n, None)])
 
     return {
         "type": "in_out",
@@ -168,8 +279,9 @@ def split_in_out_sample(
     }
 
 
-def _scan_2d(param_grid, metric, run_point):
-    """通用 1~2 维网格扫描骨架。run_point(point:dict)->window（_run_window 的返回）。
+def _scan_2d(param_grid, metric, run_point=None, *, run_points=None):
+    """通用 1~2 维网格扫描骨架。run_point(point:dict)->window（_run_window 的返回），
+    或 run_points(list[point])->list[window]（批量，可并行）。
     返回 {x_param,x_values,y_param,y_values,matrix,cells}。matrix[yi][xi]=metric 标量。"""
     keys = list(param_grid.keys())
     if not 1 <= len(keys) <= 2:
@@ -179,6 +291,16 @@ def _scan_2d(param_grid, metric, run_point):
     y_param = keys[1] if len(keys) == 2 else None
     y_values = list(param_grid[y_param]) if y_param else [None]
 
+    points = []
+    for yv in y_values:
+        for xv in x_values:
+            point = {x_param: xv}
+            if y_param is not None:
+                point[y_param] = yv
+            points.append(point)
+    windows = run_points(points) if run_points is not None else [run_point(pt) for pt in points]
+    it = iter(windows)
+
     matrix = []   # matrix[yi][xi] = metric 标量（或 None）
     cells = []
     for yv in y_values:
@@ -187,7 +309,7 @@ def _scan_2d(param_grid, metric, run_point):
             point = {x_param: xv}
             if y_param is not None:
                 point[y_param] = yv
-            window = run_point(point)
+            window = next(it)
             if window.get("insufficient"):
                 row.append(None)
                 cells.append({"x": xv, "y": yv, "params": dict(point), "insufficient": True})
@@ -228,7 +350,7 @@ def scan_strategy_params(
     strategy_code, ui_symbol, timeframe, start_str, end_str,
     engine_params=None, param_grid=None, *, metric="sharpe_ratio",
     min_klines=30, prepared=None,
-    data_dir=DEFAULT_DATA_DIR, funding_dir=DEFAULT_FUNDING_DIR,
+    data_dir=DEFAULT_DATA_DIR, funding_dir=DEFAULT_FUNDING_DIR, _runner=None,
 ):
     """策略内部参数网格扫描（1~2 维，契约 v3）。param_grid 缺省时取策略模块级
     PARAM_SPACE；策略未声明 PARAM_SPACE 且未显式给 grid ⇒ ValueError。engine_params
@@ -241,24 +363,26 @@ def scan_strategy_params(
         raise ValueError("策略未声明 PARAM_SPACE 且未显式提供 param_grid，无可扫描的策略参数")
     n = len(_prepared_index(prepared))
 
-    def run_point(point):
-        return _run_window(prepared, engine_params, 0, n, min_klines, funding_dir,
-                           strategy_params=dict(point))
+    runner = _runner or _serial_runner(prepared, engine_params, min_klines, funding_dir)
 
-    grid = _scan_2d(param_grid, metric, run_point)
+    def run_points(points):
+        return runner.run([(0, n, dict(pt)) for pt in points])
+
+    grid = _scan_2d(param_grid, metric, run_points=run_points)
     return {"type": "param_scan", "scan_target": "strategy",
             "contract": ROBUSTNESS_CONTRACT, "metric": metric, **grid}
 
 
-def _optimize_is(prepared, engine_params, is_start, is_end, min_klines, funding_dir, combos, metric):
+def _optimize_is(prepared, engine_params, is_start, is_end, min_klines, funding_dir, combos, metric,
+                 runner=None):
     """在 IS 段对每个候选策略参数各跑一次，按 metric【越大越好】取最优（夏普/收益/盈亏比/
     胜率都是越大越好；max_drawdown_pct 为负，max=最小回撤，亦自洽）。None/空窗/样本不足
     不参选；全不可选时退化为首个候选并标 valid=False。返回 (best_combo, best_value, valid, evaluated)。"""
+    runner = runner or _serial_runner(prepared, engine_params, min_klines, funding_dir)
+    windows = runner.run([(is_start, is_end, combo) for combo in combos])
     best = None  # (metric_value, combo)
     evaluated = 0
-    for combo in combos:
-        w = _run_window(prepared, engine_params, is_start, is_end, min_klines, funding_dir,
-                        strategy_params=combo)
+    for combo, w in zip(combos, windows):
         if w.get("insufficient") or w.get("empty"):
             continue
         mv = w["metrics"].get(metric)
@@ -278,8 +402,12 @@ def walk_forward(
     param_grid=None, optimize_metric="sharpe_ratio",
     min_klines=30, prepared=None,
     data_dir=DEFAULT_DATA_DIR, funding_dir=DEFAULT_FUNDING_DIR,
+    max_combos=None, _runner=None,
 ):
     """walk-forward 前推。
+    max_combos：候选参数组合数上限；超出时按固定种子抽样 max_combos 个（每窗同一批），
+    报告里如实标注 param_candidates_total / param_candidates_used / param_sampled。
+    缺省 None = 穷举（旧行为）。
     - 给定 param_grid（或策略声明了 PARAM_SPACE 自动取用）⇒【传统 WFO】：每窗先在 IS 段按
       optimize_metric 寻优策略参数，再以最优参数评 OOS 段。IS 严格早于 OOS ⇒ 参数选择不含
       未来函数（OOS 是真正的样本外）。
@@ -297,6 +425,11 @@ def walk_forward(
         param_grid = _param_space_of(strategy_code)
     combos = _cartesian(param_grid) if param_grid else None
     optimized = bool(combos)
+    combos_total = len(combos) if combos else 0
+    sampled = False
+    if combos:
+        combos, sampled = _sample_combos(combos, max_combos)
+    runner = _runner or _serial_runner(prepared, engine_params, min_klines, funding_dir)
 
     index = _prepared_index(prepared)
     n = len(index)
@@ -314,14 +447,14 @@ def walk_forward(
         train = {"start": str(index[is_start]), "end": str(index[is_end - 1]), "bars": is_end - is_start}
         if optimized:
             best_combo, best_val, valid, evaluated = _optimize_is(
-                prepared, engine_params, is_start, is_end, min_klines, funding_dir, combos, optimize_metric)
-            oos_window = _run_window(prepared, engine_params, oos_start, oos_end, min_klines, funding_dir,
-                                     strategy_params=best_combo)
+                prepared, engine_params, is_start, is_end, min_klines, funding_dir, combos, optimize_metric,
+                runner=runner)
+            oos_window = runner.run([(oos_start, oos_end, best_combo)])[0]
             train.update({"chosen_params": best_combo, "is_metric": best_val,
                           "is_metric_name": optimize_metric, "is_optimized": valid,
                           "candidates_evaluated": evaluated})
         else:
-            oos_window = _run_window(prepared, engine_params, oos_start, oos_end, min_klines, funding_dir)
+            oos_window = runner.run([(oos_start, oos_end, None)])[0]
 
         windows.append({"index": k, "train": train, "test": oos_window})
         k += 1
@@ -335,6 +468,9 @@ def walk_forward(
         "optimized": optimized,
         "optimize_metric": optimize_metric if optimized else None,
         "param_grid": param_grid if optimized else None,
+        "param_candidates_total": combos_total if optimized else None,
+        "param_candidates_used": len(combos) if optimized else None,
+        "param_sampled": sampled,
         "wfo_note": note,
         "window_def": {"train_bars": train_bars, "test_bars": test_bars, "step_bars": step, "anchored": anchored},
         "windows": windows,
@@ -399,12 +535,18 @@ def run_full_analysis(
     scan_metric="sharpe_ratio", optimize_metric="sharpe_ratio",
     min_window_bars=20, prepared=None,
     data_dir=DEFAULT_DATA_DIR, funding_dir=DEFAULT_FUNDING_DIR,
+    workers=1, max_combos=None, progress=None, should_stop=None,
 ):
     """一站式稳健性分析编排（webUI 面板用）：加载【一次】数据，复跑样本内外切分 +
     walk-forward（策略声明 PARAM_SPACE 则自动真 WFO）+ 策略参数热力图扫描（若有
     PARAM_SPACE）。WFO 训练/测试窗按全窗根数比例派生（train_frac/test_frac）。
     返回单一 JSON-able 报告 dict（各子分析仍各自 JSON-able）。数据不足以切窗时
-    available=False + reason。"""
+    available=False + reason。
+
+    提速 / 交互（均可选，缺省与旧行为一致）：
+    - workers>1：窗口回测分到多进程并行（结果与串行逐一相同，顺序确定）；
+    - max_combos：WFO 寻优候选组合上限（超出则固定种子抽样，报告里标注）；
+    - progress(done, total)：每跑完一个窗口回调；should_stop() 为真 ⇒ 抛 RobustnessCancelled。"""
     if prepared is None:
         prepared = load_for_backtest(strategy_code, ui_symbol, timeframe, start_str, end_str, data_dir=data_dir)
 
@@ -419,26 +561,41 @@ def run_full_analysis(
             "meta": {"display_symbol": prepared["display_symbol"], "timeframe": timeframe, "kline_count": n},
         }
 
-    in_out = split_in_out_sample(
-        strategy_code, ui_symbol, timeframe, start_str, end_str,
-        engine_params=engine_params, split_ratio=split_ratio,
-        min_klines=min_window_bars, prepared=prepared, funding_dir=funding_dir)
-
     train_bars = max(min_window_bars, int(n * train_frac))
     test_bars = max(min_window_bars, int(n * test_frac))
-    wfo = walk_forward(
-        strategy_code, ui_symbol, timeframe, start_str, end_str,
-        engine_params=engine_params, train_bars=train_bars, test_bars=test_bars,
-        step_bars=test_bars, anchored=anchored, optimize_metric=optimize_metric,
-        min_klines=min_window_bars, prepared=prepared, funding_dir=funding_dir)
-
     param_space = _param_space_of(strategy_code)
-    scan = None
-    if param_space:
-        scan = scan_strategy_params(
+
+    # 进度总数：IS/OOS 2 次 + WFO 每窗（寻优候选数 + 1 次 OOS）+ 热力图格数
+    n_windows = max(0, (n - train_bars - test_bars) // test_bars + 1) if n >= train_bars + test_bars else 0
+    n_candidates = len(_sample_combos(_cartesian(param_space), max_combos)[0]) if param_space else 0
+    scan_grid = _scan_grid_from_space(param_space) if param_space else None
+    n_scan = math.prod(len(v) for v in scan_grid.values()) if scan_grid else 0
+    total = 2 + n_windows * (n_candidates + 1) + n_scan
+
+    runner = WindowRunner(prepared, engine_params, min_window_bars, funding_dir,
+                          workers=workers, progress=progress, should_stop=should_stop, total=total)
+    try:
+        in_out = split_in_out_sample(
             strategy_code, ui_symbol, timeframe, start_str, end_str,
-            engine_params=engine_params, param_grid=_scan_grid_from_space(param_space),
-            metric=scan_metric, min_klines=min_window_bars, prepared=prepared, funding_dir=funding_dir)
+            engine_params=engine_params, split_ratio=split_ratio,
+            min_klines=min_window_bars, prepared=prepared, funding_dir=funding_dir, _runner=runner)
+
+        wfo = walk_forward(
+            strategy_code, ui_symbol, timeframe, start_str, end_str,
+            engine_params=engine_params, train_bars=train_bars, test_bars=test_bars,
+            step_bars=test_bars, anchored=anchored, optimize_metric=optimize_metric,
+            min_klines=min_window_bars, prepared=prepared, funding_dir=funding_dir,
+            max_combos=max_combos, _runner=runner)
+
+        scan = None
+        if param_space:
+            scan = scan_strategy_params(
+                strategy_code, ui_symbol, timeframe, start_str, end_str,
+                engine_params=engine_params, param_grid=scan_grid,
+                metric=scan_metric, min_klines=min_window_bars, prepared=prepared, funding_dir=funding_dir,
+                _runner=runner)
+    finally:
+        runner.close()
 
     return {
         "type": "robustness_report",

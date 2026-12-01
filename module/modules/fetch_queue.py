@@ -60,6 +60,7 @@ _MODE: dict = {}           # symbol -> "initial" | "update"
 _DIR_OF: dict = {}         # symbol -> 拉取目录（总取最新请求目录）
 _ALL: list = []            # 本批登记过的全部币种（顺序，供悬停清单）
 _ERRORS: list = []         # 失败币种
+_ERROR_MSG: dict = {}       # 失败币种 -> 失败原因（异常类型 + 信息，给界面展示）
 _CURRENT = None            # 正在拉取的币种
 _TOTAL = 0                 # 本批总数
 _DONE = 0                  # 已完成数（成功+失败）
@@ -78,6 +79,7 @@ def _reset_locked():
     _DIR_OF.clear()
     _ALL.clear()
     _ERRORS.clear()
+    _ERROR_MSG.clear()
     _FORCE_INTEGRITY.clear()
     _TOTAL = 0
     _DONE = 0
@@ -196,6 +198,7 @@ def _run():
             _FORCE_INTEGRITY.discard(cand)
 
         ok = False
+        err_msg = ""
         try:
             # 先检查/修复缺口（白名单控开销），再增量更新。完整性这步最佳努力——
             # 失败只吞掉、绝不阻断正常更新（数据可用性优先）。force_integrity=True
@@ -207,7 +210,10 @@ def _run():
                     pass
             Obtain_K(cand, save_dir=data_dir)
             ok = bool(has_kline_data(cand, data_dir=data_dir))
-        except Exception:
+            if not ok:
+                err_msg = "下载结束但本地没有数据文件（交易对不存在或网络错误）"
+        except Exception as e:
+            err_msg = f"{type(e).__name__}: {e}"[:300]
             # 注：原子写在重试预算耗尽时会抛 Load_real_kline.AtomicWriteConflict
             # （OSError 子类，代表「数据其实已下好、只是 os.replace 被读句柄
             # 长期占用」），语义上应可重试而非永久失败。但「冲突标的免疫去重
@@ -223,6 +229,8 @@ def _run():
                 _DONE += 1
                 if not ok and cand not in _ERRORS:
                     _ERRORS.append(cand)
+                if not ok:
+                    _ERROR_MSG[cand] = err_msg
                 if _CURRENT == cand:
                     _CURRENT = None
                 # 在同一锁块内同时清 _CURRENT 与设 _FINISHED_AT，
@@ -259,6 +267,7 @@ def snapshot() -> dict:
             "current_mode": _MODE.get(_CURRENT) if _CURRENT else None,
             "symbols": [(s, _MODE.get(s, "update")) for s in _ALL],
             "errors": list(_ERRORS),
+            "error_messages": dict(_ERROR_MSG),
         }
 
 

@@ -242,3 +242,16 @@ def test_enqueue_after_idle_reuses_worker(tmp_path, monkeypatch):
     assert fetch_queue._WORKER is worker1
     snap = fetch_queue.snapshot()
     assert snap["done"] == snap["total"] == 1  # 新批已重置计数
+
+
+def test_failure_reason_is_reported(tmp_path, monkeypatch):
+    """拉取失败时快照带上失败原因（界面要能告诉用户为什么失败，而不是只说失败）。"""
+    def boom(symbol, save_dir):
+        raise OSError("证书库读取失败")
+
+    monkeypatch.setattr(fetch_queue, "Obtain_K", boom)
+    fetch_queue.enqueue(["AAAUSDT"], str(tmp_path))
+    assert _wait_idle()
+    snap = fetch_queue.snapshot()
+    assert snap["errors"] == ["AAAUSDT"]
+    assert snap["error_messages"]["AAAUSDT"] == "OSError: 证书库读取失败"
