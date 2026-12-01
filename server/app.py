@@ -79,6 +79,10 @@ def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> Fas
         response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        else:
+            # 前端是不打包的原生 ES 模块：不带缓存头时浏览器会按经验规则直接用旧文件，
+            # 升级后页面拿到新旧混搭的模块。no-cache = 每次带 ETag 重新验证（没变就 304）。
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     # ------------------------------------------------------------ 配置

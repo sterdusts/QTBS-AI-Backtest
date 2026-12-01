@@ -83,19 +83,19 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
   // 买入持有：单标的 = 首根开盘买入；组合 = 各标的归一化收盘价的等权平均
   const bhData = [];
   if (multi) {
-    for (const [t] of equity) {
-      const vals = lineSets.map((l) => { const i = floorIdx(l.times, t); return i >= 0 ? l.data[i].value : null; }).filter((v) => v != null);
-      if (vals.length) bhData.push({ time: t, value: initialCash * vals.reduce((a, x) => a + x, 0) / vals.length });
+    for (const [tm] of equity) {
+      const vals = lineSets.map((l) => { const i = floorIdx(l.times, tm); return i >= 0 ? l.data[i].value : null; }).filter((v) => v != null);
+      if (vals.length) bhData.push({ time: tm, value: initialCash * vals.reduce((a, x) => a + x, 0) / vals.length });
     }
   } else {
     const closeAt = new Map(candles.map((c) => [c.time, c.close]));
     const base = candles[0].open || candles[0].close;
-    for (const [t] of equity) if (closeAt.has(t)) bhData.push({ time: t, value: initialCash * closeAt.get(t) / base });
+    for (const [tm] of equity) if (closeAt.has(tm)) bhData.push({ time: tm, value: initialCash * closeAt.get(tm) / base });
   }
-  const eqData = equity.map(([t, v]) => ({ time: t, value: v }));
+  const eqData = equity.map(([tm, v]) => ({ time: tm, value: v }));
   let peak = -Infinity;
-  const ddData = equity.map(([t, v]) => { peak = Math.max(peak, v); return { time: t, value: peak > 0 ? (v / peak - 1) * 100 : 0 }; });
-  const snap = (t) => { const i = floorIdx(times, t); return i >= 0 ? times[i] : null; };
+  const ddData = equity.map(([tm, v]) => { peak = Math.max(peak, v); return { time: tm, value: peak > 0 ? (v / peak - 1) * 100 : 0 }; });
+  const snap = (tm) => { const i = floorIdx(times, tm); return i >= 0 ? times[i] : null; };
 
   // ---- 图表 ----
   const chart = LWC.createChart(host, {
@@ -173,24 +173,24 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
   // ---- 图例（十字光标读数） ----
   const eqTimes = eqData.map((d) => d.time);
   function legendAt(idx) {
-    const t = times[Math.max(0, Math.min(times.length - 1, idx))];
-    const ei = floorIdx(eqTimes, t);
+    const tm = times[Math.max(0, Math.min(times.length - 1, idx))];
+    const ei = floorIdx(eqTimes, tm);
     const ev = ei >= 0 ? eqData[ei].value : null;
-    const bi = floorIdx(bhData, t, (d) => d.time);
+    const bi = floorIdx(bhData, tm, (d) => d.time);
     const bv = bi >= 0 ? bhData[bi].value : null;
     const dv = ei >= 0 ? ddData[ei].value : null;
     let price = "";
     if (multi) {
       price = lineSets.map((l) => {
-        const i = floorIdx(l.times, t);
+        const i = floorIdx(l.times, tm);
         return `<span><i class="legend-dot" style="background:var(${l.colorVar})"></i> ${l.symbol.replace("USDT", "")} <b>${i >= 0 ? "×" + fmtNum(l.data[i].value, 2) : "—"}</b></span>`;
       }).join("");
     } else {
-      const c = candles[floorIdx(times, t)];
+      const c = candles[floorIdx(times, tm)];
       const chg = (c.close / c.open - 1) * 100;
       price = `<span>${t("chart.o")} <b>${priceFmt(c.open)}</b> ${t("chart.h")} <b>${priceFmt(c.high)}</b> ${t("chart.l")} <b>${priceFmt(c.low)}</b> ${t("chart.c")} <b class="${chg >= 0 ? "up" : "down"}">${priceFmt(c.close)}</b></span>`;
     }
-    legend.innerHTML = `<span>${fmtTime(t)}</span>${price}
+    legend.innerHTML = `<span>${fmtTime(tm)}</span>${price}
       <span>${t("chart.eq")} <b>${fmtMoney(ev)}</b></span><span>${t("chart.holdShort")} <b>${fmtMoney(bv)}</b></span><span>${t("chart.drawdown")} <b class="down">${dv == null ? "—" : fmtPct(dv, 1)}</b></span>`;
     legend.appendChild(markerTag);
   }
@@ -314,13 +314,18 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
 
   const onTheme = () => applyTheme();
   window.addEventListener("qtbs:theme", onTheme);
+  let disposed = false;
 
   return {
     range: () => ({ from: times[0], to: times[times.length - 1] }),
     setSelectMode, setSelection, focusTrade, setLog,
     clearSelection() { sel = null; positionBand(); },
     fit: () => ts.fitContent(),
-    destroy() { ro.disconnect(); window.removeEventListener("qtbs:theme", onTheme); chart.remove(); },
+    destroy() {
+      if (disposed) return;   // 可重复调用：图表库对已移除的图再 remove 会抛错
+      disposed = true;
+      ro.disconnect(); window.removeEventListener("qtbs:theme", onTheme); chart.remove();
+    },
   };
 }
 
@@ -351,5 +356,6 @@ export function createCompareChart(host, series) {
   const ro = new ResizeObserver(() => chart.timeScale().fitContent());
   ro.observe(host);
   window.addEventListener("qtbs:theme", applyTheme);
-  return { destroy() { ro.disconnect(); window.removeEventListener("qtbs:theme", applyTheme); chart.remove(); } };
+  let disposed = false;
+  return { destroy() { if (disposed) return; disposed = true; ro.disconnect(); window.removeEventListener("qtbs:theme", applyTheme); chart.remove(); } };
 }

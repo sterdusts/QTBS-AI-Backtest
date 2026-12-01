@@ -492,3 +492,7 @@ code { font-size: 12px; background: var(--surface-3); padding: 1px 5px; border-r
 [dir="rtl"] .code-block, [dir="rtl"] .code-edit { text-align: left; }
 [dir="rtl"] .composer textarea, [dir="rtl"] .msg-user { text-align: start; }
 [dir="rtl"] .rules dd, [dir="rtl"] .kv dd { text-align: start; }
+
+/* 长语言（俄语等）下停靠面板的页签不换行，放不下时横向滚动 */
+.dock-tabs { overflow-x: auto; scrollbar-width: thin; }
+.dock-tab, .dock-tools { white-space: nowrap; flex: none; }

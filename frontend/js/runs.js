@@ -72,7 +72,7 @@ export function renderRuns(view) {
           <td class="muted">${esc(String(r.timestamp || "").slice(0, 16))}</td>
           <td class="title-cell" title="${esc(r.turn_text || r.prompt_head)}"><b>${esc(r.title)}</b> <span class="badge">v${r.version}</span></td>
           <td>${esc(r.symbol)} · ${esc(r.timeframe)}</td>
-          <td class="muted">${esc(String(r.start || "").slice(0, 10))} → ${esc(String(r.end || "").slice(0, 10))}</td>
+          <td class="muted"><bdi dir="ltr">${esc(String(r.start || "").slice(0, 10))} → ${esc(String(r.end || "").slice(0, 10))}</bdi></td>
           <td class="r ${pnlClass(r.total_return_pct)}" title="${esc(ret.sub)}">${ret.main}</td>
           <td class="r muted">${bh.main}</td>
           <td class="r ${pnlClass(r.annual_return_pct)}">${fmtPct(r.annual_return_pct, 1)}</td>
@@ -190,7 +190,7 @@ export function renderCompare(view, ids) {
     const paramRows = P.map(([key, get]) => {
       const vals = runs.map((r) => String(get(r) ?? "—"));
       const diff = new Set(vals).size > 1;
-      return `<tr><td class="muted">${t(key)}</td>${vals.map((v) => `<td class="r ${diff ? "diffcell" : ""}">${esc(v)}</td>`).join("")}</tr>`;
+      return `<tr><td class="muted">${t(key)}</td>${vals.map((v) => `<td class="r ${diff ? "diffcell" : ""}"><bdi dir="ltr">${esc(v)}</bdi></td>`).join("")}</tr>`;
     }).join("");
     view.querySelector("[data-table]").innerHTML = `<thead><tr><th></th>${runs.map((r, i) => `<th class="r"><span class="legend-dot" style="background:var(${COLORS[i]})"></span> v${r.version}</th>`).join("")}</tr></thead>
       <tbody>${metricRows}<tr><td colspan="${runs.length + 1}" class="muted" style="font-size:11.5px;padding-top:14px">${t("cmp.paramsNote")}</td></tr>${paramRows}</tbody>`;

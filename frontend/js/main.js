@@ -8,7 +8,7 @@ import { renderRuns, renderCompare } from "./runs.js";
 import { renderData, renderSettings, queueText } from "./pages.js";
 import { fmtDate } from "./format.js";
 
-const view = document.getElementById("view");
+let view = document.getElementById("view");
 const nav = document.getElementById("nav");
 const toggleBtn = document.getElementById("theme-toggle");
 const dataChip = document.getElementById("data-chip");
@@ -27,7 +27,13 @@ function route() {
   const page = parts[0] || "studio";
   nav.querySelectorAll("a").forEach((a) => a.classList.toggle("active", a.dataset.route === page));
   current?.destroy?.();
-  view.innerHTML = "";
+  // 每个页面都在 view 上挂点击监听；换成全新的容器，旧页面的监听随旧元素一起丢弃。
+  // 否则切页 / 换语言后旧实例的监听还在，一次点击会被处理多次（例如重复提交任务）。
+  const fresh = document.createElement("main");
+  fresh.className = view.className;
+  fresh.id = view.id;
+  view.replaceWith(fresh);
+  view = fresh;
   if (page === "runs" && parts[1] === "compare") current = renderCompare(view, (q.get("ids") || "").split(",").filter(Boolean));
   else if (page === "runs") current = renderRuns(view);
   else if (page === "data") current = renderData(view);

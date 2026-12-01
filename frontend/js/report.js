@@ -46,7 +46,7 @@ export async function renderReport(el, runId, opts = {}) {
       <div style="min-width:0">
         <div class="rp-title"><span class="t">${esc(run.title)}</span><span class="badge">v${run.version ?? "?"}</span>
           ${isNum(run.review?.match_score) ? `<span class="badge ok" title="${esc(t("review.scoreTip"))}">${t("review.match", { n: Math.floor(run.review.match_score) })}</span>` : ""}</div>
-        <div class="rp-meta">${esc(p.symbol || "—")} · ${esc(p.timeframe || "—")} · ${esc(String(p.actual_start || "").slice(0, 10))} → ${esc(String(p.actual_end || "").slice(0, 10))} · ${esc(p.leverage ?? "—")}x · ${t("rp.initial", { cash: fmtMoney(p.initial_cash) })} · ${t("rp.ranAt", { ts: esc(String(run.timestamp || "").slice(0, 16)) })}</div>
+        <div class="rp-meta">${esc(p.symbol || "—")} · ${esc(p.timeframe || "—")} · <bdi dir="ltr">${esc(String(p.actual_start || "").slice(0, 10))} → ${esc(String(p.actual_end || "").slice(0, 10))}</bdi> · ${esc(p.leverage ?? "—")}x · ${t("rp.initial", { cash: fmtMoney(p.initial_cash) })} · ${t("rp.ranAt", { ts: esc(String(run.timestamp || "").slice(0, 16)) })}</div>
       </div>
       <div class="rp-actions">
         <button class="btn btn-ghost btn-sm icon-btn" data-act="focus" title="${esc(t(opts.focus ? "rp.unfocus" : "rp.focus"))}">${icon(opts.focus ? "minimize" : "maximize")}</button>
@@ -161,7 +161,7 @@ export async function renderReport(el, runId, opts = {}) {
     const sm = 1 + (m.total_return_pct ?? 0) / 100, bm = 1 + (model.bh ?? 0) / 100;
     const vs = isNum(model.bh) && bm > 0 ? (sm >= bm ? t("kpi.timesHold", { k: fmtMult(sm / bm).slice(1) }) : t("kpi.lagHold")) : "";
     kpisEl.innerHTML = [
-      kpi(t("kpi.total"), tr.main, tr.sub || `${fmtMoney(p.initial_cash)} → ${fmtMoney(m.final_equity)}`, pnlClass(m.total_return_pct)),
+      kpi(t("kpi.total"), tr.main, tr.sub || `<bdi dir="ltr">${fmtMoney(p.initial_cash)} → ${fmtMoney(m.final_equity)}</bdi>`, pnlClass(m.total_return_pct)),
       kpi(holdLabel, bh.main, vs, pnlClass(model.bh)),
       kpi(t("kpi.annual"), fmtPct(m.annual_return_pct, 1), "", pnlClass(m.annual_return_pct)),
       kpi(t("kpi.mdd"), fmtPct(m.max_drawdown_pct, 1), "", "down"),
@@ -299,7 +299,7 @@ export async function renderReport(el, runId, opts = {}) {
     const windows = rb.wfo_windows || [];
     const winTable = windows.length ? `<h4>${t("rb.windows")} <span class="muted">${t(rb.optimized ? "rb.windowsOpt" : "rb.windowsFixed")}</span></h4>
       <div class="card" style="overflow:auto"><table class="tbl"><thead><tr><th>${t("rb.window")}</th><th>${t("rb.oosRange")}</th><th class="r">${t("rb.ret")}</th><th class="r">${t("kpi.sharpe")}</th><th class="r">${t("rb.dd")}</th><th class="r">${t("kpi.trades")}</th></tr></thead>
-      <tbody>${windows.map((w) => `<tr><td class="muted">#${w.index}</td><td>${esc(String(w.test_start || "").slice(0, 10))} → ${esc(String(w.test_end || "").slice(0, 10))}</td>
+      <tbody>${windows.map((w) => `<tr><td class="muted">#${w.index}</td><td><bdi dir="ltr">${esc(String(w.test_start || "").slice(0, 10))} → ${esc(String(w.test_end || "").slice(0, 10))}</bdi></td>
         ${w.insufficient ? `<td colspan="4" class="muted">${t("rb.insufficient")}</td>` : `<td class="r ${pnlClass(w.ret)}">${fmtPct(w.ret, 1)}</td><td class="r">${fmtNum(w.sharpe, 2)}</td><td class="r down">${fmtPct(w.mdd, 1)}</td><td class="r">${w.trades ?? "—"}${w.empty ? ` <span class="badge">${t("rb.emptyWin")}</span>` : ""}</td>`}</tr>`).join("")}</tbody></table></div>` : "";
 
     let drift = "";
@@ -327,7 +327,7 @@ export async function renderReport(el, runId, opts = {}) {
         <div class="card" style="overflow:auto" dir="ltr"><table class="tbl heat"><thead><tr><th>${esc(H.y_param || "")}${H.y_param ? " \\ " : ""}${esc(H.x_param)}</th>${H.x_values.map((x) => `<th class="r">${esc(x)}</th>`).join("")}</tr></thead>
         <tbody>${H.matrix.map((row, yi) => `<tr><td class="muted">${esc(ys[yi] ?? "")}</td>${row.map((v) => `<td class="r" style="background:${heatColor(v, lo, hi)}">${fmtNum(v, 2)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
     } else if (H?.best) {
-      hm = `<h4>${t("rb.heatmap")} <span class="muted">${esc(H.metric || "")}</span></h4><div class="dim" style="font-size:13px">${t("rb.best")} <span class="mono">${esc(typeof H.best === "object" ? Object.entries(H.best).map(([k, v]) => `${k}=${v}`).join(" · ") : H.best)}</span> → <b>${fmtNum(H.value, 3)}</b>
+      hm = `<h4>${t("rb.heatmap")} <span class="muted">${esc(H.metric || "")}</span></h4><div class="dim" style="font-size:13px">${t("rb.best")} <span class="mono">${esc(typeof H.best === "object" ? Object.entries(H.best).map(([k, v]) => `${k}=${v}`).join(" · ") : H.best)}</span> <bdi dir="ltr">→ <b>${fmtNum(H.value, 3)}</b></bdi>
         <span class="muted">${t("rb.bestOnly")}</span></div>`;
     }
 
@@ -476,7 +476,10 @@ export async function renderReport(el, runId, opts = {}) {
 
   return {
     run,
-    destroy() { destroyed = true; clearTimeout(pollTimer); chart?.destroy(); document.removeEventListener("keydown", onKey); },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true; clearTimeout(pollTimer); chart?.destroy(); document.removeEventListener("keydown", onKey);
+    },
     setRange: (key) => applyPreset(key),
     openTab: (tab) => { state.tab = tab; renderDock(); },
   };

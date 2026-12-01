@@ -161,14 +161,13 @@ export function renderStudio(view, opts = {}) {
     const selected = st.reportOpen && st.runId === r.id;
     const range = `${String(r.start || "").slice(0, 10)} → ${String(r.end || "").slice(0, 10)}`;
     const multi = (r.route_symbols || []).length > 1;
-    const pr = r.robustness_progress;
-    const pending = r.robustness_pending
-      ? `<span class="badge">${icon("loader", "spin")}${t("studio.rbRunning")}${pr?.total ? ` ${Math.round((pr.done / pr.total) * 100)}%` : ""}</span>` : "";
+    // 实时进度在报告的稳健性页（会轮询）；卡片只是会话列表刷新时的快照，不显示百分比免得前后对不上
+    const pending = r.robustness_pending ? `<span class="badge">${icon("loader", "spin")}${t("studio.rbRunning")}</span>` : "";
     return `<div class="ai">${aiLabel(`v${r.version} · ${String(r.timestamp || "").slice(0, 16)}`)}
       <div class="ai-card${selected ? " selected" : ""}" data-run="${r.id}">
         <div class="card-head">
           <h3>${t("studio.done")} <span class="badge">v${r.version}</span>${isNum(r.review_score) ? `<span class="badge ok" title="${esc(t("review.scoreTip"))}">${t("review.match", { n: Math.floor(r.review_score) })}</span>` : ""}${pending}</h3>
-          <span class="muted" style="font-size:12px">${esc(r.symbol || "")} · ${esc(r.timeframe || "")} · ${esc(range)} · ${esc(r.leverage ?? "—")}x</span>
+          <span class="muted" style="font-size:12px">${esc(r.symbol || "")} · ${esc(r.timeframe || "")} · <bdi dir="ltr">${esc(range)}</bdi> · ${esc(r.leverage ?? "—")}x</span>
         </div>
         <div class="mini-kpis">
           <div class="mini-kpi"><div class="k">${t("kpi.total")}</div><div class="v ${r.total_return_pct >= 0 ? "up" : "down"}">${ret.main}</div><div class="s">${ret.sub || "&nbsp;"}</div></div>
@@ -194,7 +193,7 @@ export function renderStudio(view, opts = {}) {
   }
 
   function changeList(changes) {
-    return Object.entries(changes).map(([k, v]) => `<dt>${esc(t(`cfg.${k}`))}</dt><dd><span class="badge accent">${t("studio.changed")}</span> ${esc(v.from === "@today" ? t("cfg.today") : v.from ?? "—")} → <b>${esc(v.to)}</b></dd>`).join("");
+    return Object.entries(changes).map(([k, v]) => `<dt>${esc(t(`cfg.${k}`))}</dt><dd><span class="badge accent">${t("studio.changed")}</span> <bdi dir="ltr">${esc(v.from === "@today" ? t("cfg.today") : v.from ?? "—")} → <b>${esc(v.to)}</b></bdi></dd>`).join("");
   }
 
   function interpCard(it) {
@@ -471,6 +470,7 @@ export function renderStudio(view, opts = {}) {
     renderThreads();
     renderChat({ keepScroll: true });
     renderChips();
+    syncHash();   // 草稿跑出第一个结果后变成正式会话，地址栏带上会话 ID
   }
 
   // ---------------- 发送 → 理解 ----------------
@@ -699,6 +699,7 @@ export function renderStudio(view, opts = {}) {
   }
 
   view.addEventListener("click", (e) => {
+    if (destroyed) return;
     const b = e.target.closest("button");
     if (!b || !view.contains(b) || b.closest(".report")) return;
     if (b.dataset.thread) return selectThread(b.dataset.thread);
@@ -790,6 +791,6 @@ export function renderStudio(view, opts = {}) {
 
   return {
     name: "studio",
-    destroy() { destroyed = true; save(); pollers.forEach(clearTimeout); closePopover(); report?.destroy(); },
+    destroy() { destroyed = true; save(); pollers.forEach(clearTimeout); closePopover(); report?.destroy(); report = null; },
   };
 }
