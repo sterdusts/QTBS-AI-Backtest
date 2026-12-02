@@ -212,10 +212,8 @@ Currently supported languages:
 
 ### Frontend
 
-- Gradio
-- HTML
-- CSS
-- JavaScript
+- New interface: FastAPI backend (`server/`) + static ES-module frontend (`frontend/`, no build step), Lightweight Charts
+- Classic interface: Gradio
 
 ### AI System
 
@@ -269,14 +267,27 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
-Run the project:
+Run the project (new interface, http://127.0.0.1:7861):
+
+```bash
+python -m server
+```
+
+The new interface is a chat-first workspace: describe a strategy, confirm the
+rules the AI extracted, then generation → review → backtest → robustness run as
+a background job, and the report opens as a chart terminal (K-line / equity vs
+buy-and-hold / drawdown, range selection with per-range stats, trades, robustness,
+code and review). It has light and dark themes and is Chinese-only for now.
+
+The classic Gradio interface (6 languages) is still available:
 
 ```bash
 python webUI.py
 ```
 
-On Windows you can simply double-click `QTBS launcher.bat` — it creates the
-virtual environment and installs dependencies automatically on first run.
+On Windows you can simply double-click `QTBS launcher.bat` (new interface) or
+`QTBS launcher (classic).bat` — they create the virtual environment and install
+dependencies automatically on first run.
 
 Run the test suite (golden-sample tests locking the engine semantics):
 
@@ -578,10 +589,8 @@ K 线数据自动保持最新：
 
 ## 前端
 
-- Gradio
-- HTML
-- CSS
-- JavaScript
+- 新界面：FastAPI 后端（`server/`）+ 无需构建的静态前端（`frontend/`，原生 ES 模块）+ Lightweight Charts
+- 旧界面：Gradio
 
 ## AI 系统
 
@@ -635,13 +644,24 @@ https://platform.deepseek.com/
 pip install -r requirements.txt
 ```
 
-运行项目：
+运行项目（新界面，http://127.0.0.1:7861）：
+
+```bash
+python -m server
+```
+
+新界面以对话为入口：描述策略 → 确认 AI 拆出的规则 → 后台依次生成代码、审查、回测、稳健性检验，
+结果以图表终端的形式打开（K 线 / 权益对比买入持有 / 回撤三层联动，框选任意区间看区间统计，成交、稳健性、
+代码与审查、参数）。支持浅色 / 深色主题，目前只有中文。
+
+旧的 Gradio 界面（6 种语言）仍可使用：
 
 ```bash
 python webUI.py
 ```
 
-Windows 下也可以直接双击 `QTBS launcher.bat`——首次运行会自动创建虚拟环境并安装依赖。
+Windows 下也可以直接双击 `QTBS launcher.bat`（新界面）或 `QTBS launcher (classic).bat`（旧界面）——
+首次运行会自动创建虚拟环境并安装依赖。
 
 运行测试（锁定引擎语义的金样例测试）：
 
@@ -1006,13 +1026,19 @@ https://platform.deepseek.com/
 pip install -r requirements.txt
 ```
 
-프로젝트 실행:
+프로젝트 실행 (새 인터페이스, http://127.0.0.1:7861, 현재 중국어만 지원):
+
+```bash
+python -m server
+```
+
+기존 Gradio 인터페이스(6개 언어):
 
 ```bash
 python webUI.py
 ```
 
-Windows에서는 `QTBS launcher.bat`를 더블클릭하면 됩니다. 첫 실행 시 가상환경 생성과 의존성 설치가 자동으로 진행됩니다.
+Windows에서는 `QTBS launcher.bat`(새 인터페이스) 또는 `QTBS launcher (classic).bat`(기존 인터페이스)를 더블클릭하면 됩니다. 첫 실행 시 가상환경 생성과 의존성 설치가 자동으로 진행됩니다.
 
 테스트 실행(엔진 의미론을 고정하는 골든 샘플 테스트):
 

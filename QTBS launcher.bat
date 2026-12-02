@@ -14,6 +14,7 @@ call .venv\Scripts\activate
 
 pip install -r requirements.txt
 
-python webUI.py
+rem New interface (FastAPI + frontend/); the classic Gradio UI is "QTBS launcher (classic).bat"
+python -m server
 
 pause

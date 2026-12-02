@@ -2,12 +2,19 @@ import os
 import sys
 import time
 import pandas as pd
-from binance.client import Client
 
 # 允许独立运行（python cryptocurrency_data/obtain_K_data.py）时找到项目根
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
+
+# binance 依赖的 aiohttp 一导入就加载 Windows 系统证书库；证书库里有互相冲突的证书时
+# 整批加载失败、导入直接报错。兜底必须装在导入 binance 之前
+from module.modules.win_cert_store import ensure_cert_store_loadable  # noqa: E402
+
+ensure_cert_store_loadable()
+
+from binance.client import Client  # noqa: E402
 
 # 符号归一化与文件命名单源在 Load_real_kline：下载侧与读取侧
 # 任何一边单独改动都会让对方找不到文件，不要在本文件重新定义

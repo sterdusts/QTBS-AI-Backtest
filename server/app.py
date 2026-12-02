@@ -1,0 +1,215 @@
+"""FastAPI 应用：/api/* 接口 + 托管 frontend/ 静态页面。"""
+
+import os
+import threading
+from contextlib import asynccontextmanager
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from module.AI.api_config import ENV_PATH
+from module.AI.deepseek_strategy_interpreter import interpret_strategy_with_deepseek
+from module.modules import fetch_queue
+from module.modules.data_panel import DEFAULT_DATA_DIR, list_local_symbols
+
+from server import market, records
+from server.i18n import msg
+from server.jobs import JobError, JobManager
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FRONTEND_DIR = os.path.join(ROOT, "frontend")
+
+# 只接受本机访问：Host 头白名单挡 DNS 重绑定；写操作要求自定义头，
+# 跨站页面发不出带自定义头的请求（预检过不了），本机服务不会被别的网页驱动去跑代码。
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+_WRITE_HEADER = "x-qtbs"
+
+
+def _host_of(header: str) -> str:
+    """Host 头去掉端口：127.0.0.1:7861 → 127.0.0.1；[::1]:7861 → [::1]。"""
+    if header.startswith("["):
+        return header.split("]")[0] + "]"
+    return header.split(":")[0]
+
+
+def _lang(request) -> str:
+    return request.headers.get("x-qtbs-lang") or "zh"
+
+
+def _enqueue_update(force_integrity=False):
+    local = list_local_symbols(DEFAULT_DATA_DIR)
+    targets = local if local else fetch_queue.DEFAULT_INITIAL_SYMBOLS
+    fetch_queue.enqueue(targets, DEFAULT_DATA_DIR, force_integrity=force_integrity)
+
+
+def _api_key_configured() -> bool:
+    if os.getenv("DEEPSEEK_API_KEY"):
+        return True
+    try:
+        with open(ENV_PATH, encoding="utf-8") as fh:
+            return any(line.strip().startswith("DEEPSEEK_API_KEY=") and line.split("=", 1)[1].strip()
+                       for line in fh)
+    except OSError:
+        return False
+
+
+def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app):
+        if start_background:
+            # 与旧界面 on_app_start 一致：启动时扫描本地标的后台增量更新（首次使用拉默认币种）
+            if not fetch_queue.is_running():
+                _enqueue_update()
+            threading.Thread(target=records.compute_missing_benchmarks, daemon=True, name="qtbs-bh").start()
+        yield
+
+    app = FastAPI(title="QTBS", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    jobs = JobManager()
+    allowed = _ALLOWED_HOSTS | set(extra_hosts)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        host = _host_of(request.headers.get("host") or "")
+        lang = request.headers.get("x-qtbs-lang")
+        if host not in allowed:
+            return JSONResponse({"detail": msg("forbidden_host", lang)}, status_code=403)
+        if request.method not in ("GET", "HEAD") and request.headers.get(_WRITE_HEADER) != "1":
+            return JSONResponse({"detail": msg("missing_header", lang)}, status_code=403)
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        else:
+            # 前端是不打包的原生 ES 模块：不带缓存头时浏览器会按经验规则直接用旧文件，
+            # 升级后页面拿到新旧混搭的模块。no-cache = 每次带 ETag 重新验证（没变就 304）。
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    # ------------------------------------------------------------ 配置
+    @app.get("/api/config")
+    def config():
+        return {
+            "api_key_configured": _api_key_configured(),
+            "models": {"generate": "deepseek-v4-flash", "review": "deepseek-v4-pro", "interpret": "deepseek-v4-flash"},
+            "defaults": {"symbol": "BTCUSDT", "timeframe": "4h", "start": "2017-01-01", "initial_cash": 1000,
+                         "leverage": 1, "position_size_percent": 100, "fee_rate_percent": 0.05, "slippage_percent": 0},
+            "timeframes": ["1m", "5m", "15m", "1h", "4h", "1d"],
+            "symbols": list_local_symbols(DEFAULT_DATA_DIR),
+        }
+
+    # ------------------------------------------------------------ 留档 / 会话
+    @app.get("/api/runs")
+    def list_runs():
+        return {"runs": records.list_summaries()}
+
+    @app.get("/api/runs/{run_id}")
+    def get_run(run_id: str, request: Request):
+        try:
+            return records.detail(run_id)
+        except KeyError:
+            raise HTTPException(404, msg("run_not_found", _lang(request)))
+
+    @app.get("/api/threads")
+    def list_threads():
+        return {"threads": records.list_threads()}
+
+    @app.get("/api/threads/{thread_id}")
+    def get_thread(thread_id: str, request: Request):
+        try:
+            return records.thread_detail(thread_id)
+        except KeyError:
+            raise HTTPException(404, msg("thread_not_found", _lang(request)))
+
+    # ------------------------------------------------------------ AI 理解
+    @app.post("/api/interpret")
+    def interpret(request: Request, body: dict = Body(...)):
+        lang = body.get("language") or _lang(request)
+        message = str(body.get("message") or "").strip()
+        if not message:
+            raise HTTPException(400, msg("empty_message", lang))
+        if len(message) > 8000:
+            raise HTTPException(400, msg("message_too_long", lang))
+        try:
+            return interpret_strategy_with_deepseek(
+                message,
+                language=str(lang),
+                current_description=str(body.get("current_description") or ""),
+                run_config=body.get("run_config") if isinstance(body.get("run_config"), dict) else {},
+                symbols_locked=bool(body.get("symbols_locked")),
+                run_context=str(body.get("run_context") or "")[:4000],
+            )
+        except ValueError as e:
+            raise HTTPException(422, msg("ai_bad_output", lang, e=e))
+        except RuntimeError:   # 缺 API Key 等配置问题
+            raise HTTPException(503, msg("ai_not_configured", lang))
+        except Exception as e:
+            raise HTTPException(502, msg("ai_failed", lang, e=e))
+
+    # ------------------------------------------------------------ 任务
+    @app.post("/api/jobs")
+    def submit_job(request: Request, body: dict = Body(...)):
+        lang = body.get("language") or _lang(request)
+        kind = body.get("kind")
+        if kind not in ("full", "rerun"):
+            raise HTTPException(400, msg("bad_kind", lang))
+        payload = {k: body.get(k) for k in ("thread_id", "thread_title", "turn_text", "description",
+                                            "rules", "cfg", "code", "review")}
+        payload["language"] = lang
+        try:
+            job = jobs.submit(kind, payload)
+        except JobError as e:
+            raise HTTPException(400, e.text(lang))
+        return job.to_dict()
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str, request: Request):
+        job = jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, msg("job_not_found", _lang(request)))
+        return job.to_dict()
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        return {"cancelled": jobs.cancel(job_id)}
+
+    @app.get("/api/jobs")
+    def active_jobs():
+        return {"jobs": jobs.active()}
+
+    @app.post("/api/runs/{run_id}/robustness/stop")
+    def stop_robustness(run_id: str):
+        return {"stopped": jobs.stop_robustness(run_id)}
+
+    # ------------------------------------------------------------ 数据
+    @app.get("/api/data/status")
+    def data_status():
+        return {"queue": fetch_queue.snapshot(), "datasets": market.datasets()}
+
+    @app.post("/api/data/update")
+    def data_update():
+        if not fetch_queue.is_running():
+            _enqueue_update()
+        return {"queue": fetch_queue.snapshot()}
+
+    @app.post("/api/data/integrity")
+    def data_integrity():
+        if not fetch_queue.is_running():
+            _enqueue_update(force_integrity=True)
+        return {"queue": fetch_queue.snapshot()}
+
+    @app.get("/api/kline")
+    def kline(request: Request, symbol: str, timeframe: str, start: str | None = None, end: str | None = None,
+              market_type: str = "spot"):
+        try:
+            return market.klines(symbol, timeframe, start, end, "futures" if market_type == "futures" else "spot")
+        except FileNotFoundError:
+            raise HTTPException(404, msg("no_local_data", _lang(request), symbol=symbol))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    # ------------------------------------------------------------ 静态页面（必须最后挂：兜住其余路径）
+    if os.path.isdir(FRONTEND_DIR):
+        app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+
+    app.state.jobs = jobs
+    return app

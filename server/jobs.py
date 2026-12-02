@@ -1,0 +1,406 @@
+"""后台任务：生成 → 审查 → 回测 → 稳健性。前端轮询 GET /api/jobs/{id} 看进度。
+
+两条线程池：
+- 主流水线（生成/审查/回测）一次只跑一个，保证 AI 调用与回测按提交顺序进行；
+- 稳健性单独一个池：上一次的稳健性还在算时，下一次生成/回测不用排队等它。
+
+回测一完成就落档（robustness_pending=True）并把 run_id 交给前端展示；稳健性算完后
+原地重写同一条记录。任何一步失败都只影响这一个任务，错误原文给到前端。
+"""
+
+import threading
+import time
+import traceback
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import pandas as pd
+
+from module.AI.api_config import LANGUAGE_DISPLAY_NAMES
+from module.AI.deepseek_code_generator import generate_strategy_code_with_deepseek
+from module.AI.deepseek_strategy_reviewer import review_strategy_code_with_deepseek
+from module.analysis.robustness import RobustnessCancelled, run_full_analysis, suggest_workers
+from module.modules import run_history
+from module.modules.data_panel import list_local_symbols
+from module.Strategy.backtest_runner import InsufficientKlinesError, load_for_backtest, run_prepared
+from module.Strategy.behavior_check import format_behavior_summary, run_behavior_check
+from module.Strategy.strategy_loader import save_strategy_code_audit
+
+from server import records, robustness_view
+from server.i18n import msg
+
+STEP_LABELS = {
+    "generate": "生成策略代码",
+    "review": "审查：意图匹配 · 行为检查 · 未来函数",
+    "check": "行为检查（合成数据上试跑）",
+    "backtest": "运行回测",
+    "robustness": "稳健性检验（样本内外 + walk-forward）",
+}
+_MAX_JOBS_KEPT = 60
+# walk-forward 寻优候选组合上限：超出时按固定种子抽样（报告里如实标注）。
+# 7 个参数各 3 个值 = 2187 组，穷举要跑上万次回测（单线程数小时）。
+ROBUSTNESS_MAX_COMBOS = 256
+
+
+class JobError(Exception):
+    """可直接展示给用户的失败原因：消息键 + 参数，按请求语言翻译（server/i18n.py）。"""
+
+    def __init__(self, key, **params):
+        super().__init__(key)
+        self.key, self.params = key, params
+
+    def text(self, lang="zh"):
+        return msg(self.key, lang, **self.params)
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Job:
+    def __init__(self, kind: str, payload: dict):
+        self.id = uuid.uuid4().hex[:12]
+        self.kind = kind
+        self.payload = payload
+        self.status = "queued"
+        steps = ["generate", "review"] if kind == "full" else ["check"]
+        self.steps = [{"key": k, "label": STEP_LABELS[k], "status": "pending", "detail": ""}
+                      for k in steps + ["backtest", "robustness"]]
+        self.error = ""
+        self.run_id = None
+        self.review = None
+        self.code = payload.get("code") or ""
+        self.created = time.time()
+        self.cancel_event = threading.Event()
+        self.robust_stop = threading.Event()   # 只停稳健性（回测结果已落档）
+        self._lock = threading.Lock()
+
+    def step(self, key, status, detail=""):
+        with self._lock:
+            for s in self.steps:
+                if s["key"] == key:
+                    s["status"] = status
+                    if detail:
+                        s["detail"] = detail
+
+    def check_cancel(self):
+        if self.cancel_event.is_set():
+            raise Cancelled()
+
+    def to_dict(self):
+        with self._lock:
+            return {
+                "id": self.id, "kind": self.kind, "status": self.status, "error": self.error,
+                "steps": [dict(s) for s in self.steps], "run_id": self.run_id,
+                "review": self.review, "code": self.code if self.kind == "full" else "",
+            }
+
+
+def _validate_cfg(cfg: dict) -> dict:  # noqa: C901
+    """运行配置校验（与旧界面 validate_backtest_params 同口径）。"""
+    def num(key, default):
+        v = cfg.get(key, default)
+        if v is None or v == "":
+            return float(default)
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            raise JobError("not_number", key=key)
+        if f != f or f in (float("inf"), float("-inf")):
+            raise JobError("not_number", key=key)
+        return f
+
+    symbol = str(cfg.get("symbol") or "BTCUSDT").strip().upper() or "BTCUSDT"
+    timeframe = cfg.get("timeframe") or "4h"
+    if timeframe not in ("1m", "5m", "15m", "1h", "4h", "1d"):
+        raise JobError("bad_timeframe", tf=timeframe)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    start = str(cfg.get("start") or "2017-01-01")[:10]
+    end = str(cfg.get("end") or today)[:10]
+    for d in (start, end):
+        try:
+            datetime.strptime(d, "%Y-%m-%d")
+        except ValueError:
+            raise JobError("bad_date", d=d)
+    if start < "2017-01-01":
+        raise JobError("start_too_early")
+    if end < start:
+        raise JobError("end_before_start")
+    cash = num("initial_cash", 1000)
+    lev = num("leverage", 1)
+    pos = num("position_size_percent", 100)
+    fee = num("fee_rate_percent", 0.05)
+    slip = num("slippage_percent", 0)
+    if cash <= 0:
+        raise JobError("cash_positive")
+    if not lev.is_integer() or lev < 0 or lev > 200:
+        raise JobError("leverage_int")
+    if pos < 0 or pos > 100:
+        raise JobError("position_range")
+    if fee < 0 or slip < 0:
+        raise JobError("cost_negative")
+    lev = int(lev)
+    return {"symbol": symbol, "timeframe": timeframe, "start": start, "end": end,
+            "initial_cash": cash, "leverage": lev, "effective_leverage": 1 if lev == 0 else lev,
+            "position_size_percent": pos, "fee_rate_percent": fee, "slippage_percent": slip}
+
+
+def _to_unix(t) -> int | None:
+    try:
+        ts = pd.Timestamp(t)
+    except (ValueError, TypeError):
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
+    return int((ts - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1))
+
+
+def _buy_and_hold(prepared, data_index) -> float | None:
+    """同区间买入持有（多标的取等权平均），口径：首根开盘 → 末根收盘。"""
+    frames = list(prepared["data"].values()) if prepared["route_version"] == 2 else [prepared["df"]]
+    rets = []
+    for df in frames:
+        sub = df.loc[(df.index >= data_index[0]) & (df.index <= data_index[-1]), ["open", "close"]].dropna()
+        if len(sub) and sub["open"].iloc[0]:
+            rets.append(float(sub["close"].iloc[-1]) / float(sub["open"].iloc[0]) - 1)
+    return sum(rets) / len(rets) * 100 if rets else None
+
+
+def _summary_text(cfg, run, metrics):
+    m = metrics
+    def f(v, d=2):
+        return "—" if not isinstance(v, (int, float)) else f"{v:.{d}f}"
+    return "\n".join([
+        "回测完成。", "",
+        f"交易标的：{run['display_symbol']}", f"周期：{cfg['timeframe']}",
+        f"起始时间：{run['actual_start']}", f"结束时间：{run['actual_end']}", f"K线数量：{run['kline_count']}", "",
+        f"初始资金：{f(cfg['initial_cash'])}", f"杠杆倍数：{cfg['leverage']}x",
+        f"仓位比例：{f(cfg['position_size_percent'])}%", f"手续费率：{f(cfg['fee_rate_percent'], 4)}%",
+        f"滑点：{f(cfg['slippage_percent'], 4)}%", "",
+        f"最终权益：{f(m.get('final_equity'))}", f"总收益率：{f(m.get('total_return_pct'))}%",
+        f"年化收益：{f(m.get('annual_return_pct'))}%", f"最大回撤：{f(m.get('max_drawdown_pct'))}%",
+        f"夏普比率：{f(m.get('sharpe_ratio'))}", f"交易次数：{m.get('trade_count', '—')}",
+        f"净胜率：{f(m.get('net_win_rate'))}%",
+    ])
+
+
+class JobManager:
+    def __init__(self):
+        self._jobs: dict = {}
+        self._lock = threading.Lock()
+        self._main = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qtbs-job")
+        self._robust = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qtbs-robust")
+
+    def submit(self, kind: str, payload: dict) -> Job:
+        if kind not in ("full", "rerun"):
+            raise ValueError(kind)
+        cfg = _validate_cfg(payload.get("cfg") or {})   # 先校验，参数错误同步返回 400
+        if kind == "full" and not (payload.get("description") or "").strip():
+            raise JobError("empty_description")
+        if kind == "rerun" and not (payload.get("code") or "").strip():
+            raise JobError("empty_code")
+        job = Job(kind, {**payload, "cfg": cfg})
+        with self._lock:
+            self._jobs[job.id] = job
+            if len(self._jobs) > _MAX_JOBS_KEPT:
+                for old in sorted(self._jobs.values(), key=lambda j: j.created)[: len(self._jobs) - _MAX_JOBS_KEPT]:
+                    if old.status not in ("queued", "running"):
+                        self._jobs.pop(old.id, None)
+        self._main.submit(self._run_main, job)
+        return job
+
+    def get(self, job_id: str) -> Job | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def cancel(self, job_id: str) -> bool:
+        job = self.get(job_id)
+        if not job or job.status not in ("queued", "running"):
+            return False
+        job.cancel_event.set()
+        return True
+
+    def stop_robustness(self, run_id: str) -> bool:
+        """停止某条记录正在进行的稳健性检验（回测结果保留）。"""
+        with self._lock:
+            job = next((j for j in self._jobs.values() if j.run_id == run_id and j.status == "running"), None)
+        if job is None:
+            return False
+        job.robust_stop.set()
+        return True
+
+    def active(self) -> list:
+        """还在排队 / 运行的任务（刷新页面后前端据此恢复进度卡）。"""
+        with self._lock:
+            jobs = [j for j in self._jobs.values() if j.status in ("queued", "running")]
+        return [{**j.to_dict(), "thread_id": j.payload.get("thread_id"), "thread_title": j.payload.get("thread_title"),
+                 "turn_text": j.payload.get("turn_text"), "created": j.created} for j in sorted(jobs, key=lambda j: j.created)]
+
+    # ------------------------------------------------------------------
+    def _fail(self, job, key, message):
+        job.step(key, "error", message)
+        for s in job.steps:
+            if s["status"] == "pending":
+                s["status"] = "skipped"
+        job.error = message
+        job.status = "error"
+
+    def _run_main(self, job: Job):
+        job.status = "running"
+        p = job.payload
+        cfg = p["cfg"]
+        lang = p.get("language") or "zh"
+        current = None
+        try:
+            if job.kind == "full":
+                current = "generate"
+                job.check_cancel()
+                job.step("generate", "running")
+                try:
+                    code = generate_strategy_code_with_deepseek(
+                        user_text=p["description"], market="加密货币", symbol=cfg["symbol"],
+                        timeframe=cfg["timeframe"], language=LANGUAGE_DISPLAY_NAMES.get(lang, "简体中文"),
+                        allow_short=False, initial_cash=cfg["initial_cash"],
+                        fee_rate_percent=cfg["fee_rate_percent"], slippage_percent=cfg["slippage_percent"],
+                        available_symbols=list_local_symbols(),
+                    )
+                except Exception as e:
+                    raise JobError("generate_failed", e=e)
+                job.code = code
+                job.step("generate", "done", {"key": "lines", "n": len(code.splitlines())})
+
+                current = "review"
+                job.check_cancel()
+                job.step("review", "running")
+                behavior = run_behavior_check(code)
+                try:
+                    review = review_strategy_code_with_deepseek(
+                        user_strategy_text=p["description"], generated_code=code, language=lang,
+                        behavior_summary=format_behavior_summary(behavior))
+                except Exception as e:
+                    review = {"match_score": None, "match_summary": str(e)[:300], "summary_key": "failed", "failed": True}
+                review["behavior"] = behavior
+                review = run_history._json_safe(review)
+                job.review = review
+                score = review.get("match_score")
+                job.step("review", "done", {"key": "match", "n": int(score)} if isinstance(score, (int, float)) else {"key": "review_failed"})
+            else:
+                code = p["code"]
+                current = "check"
+                job.step("check", "running")
+                behavior = run_behavior_check(code)
+                review = dict(p.get("review") or {}) or {"match_score": None, "match_summary": "", "summary_key": "manual"}
+                review["behavior"] = behavior
+                review = run_history._json_safe(review)
+                job.review = review
+                job.step("check", "done" if behavior.get("ok") else "error",
+                         {"key": "check_ok"} if behavior.get("ok")
+                         else {"key": "check_failed", "text": str(behavior.get("error", ""))[:200]})
+
+            current = "backtest"
+            job.check_cancel()
+            job.step("backtest", "running")
+            path, prepared, engine_params, run = self._backtest(job, code, cfg, review)
+            job.step("backtest", "done", {"key": "bars", "n": run["kline_count"]})
+        except Cancelled:
+            job.status = "cancelled"
+            for s in job.steps:
+                if s["status"] in ("pending", "running"):
+                    s["status"] = "skipped"
+            return
+        except JobError as e:
+            self._fail(job, current, e.text(lang))
+            return
+        except Exception as e:  # 兜底：真实原因给到前端，堆栈打到控制台
+            traceback.print_exc()
+            self._fail(job, current, f"{type(e).__name__}: {e}")
+            return
+
+        job.step("robustness", "running")
+        self._robust.submit(self._run_robustness, job, path, code, prepared, engine_params, run, cfg)
+
+    def _backtest(self, job, code, cfg, review):
+        p = job.payload
+        save_strategy_code_audit(code)
+        engine_params = dict(
+            initial_cash=cfg["initial_cash"], fee_rate=cfg["fee_rate_percent"] / 100,
+            slippage=cfg["slippage_percent"] / 100, leverage=cfg["effective_leverage"],
+            position_size=cfg["position_size_percent"] / 100,
+        )
+        try:
+            prepared = load_for_backtest(code, cfg["symbol"], cfg["timeframe"], cfg["start"], cfg["end"])
+            run = run_prepared(prepared, engine_params, min_klines=100)
+        except InsufficientKlinesError as e:
+            raise JobError("too_few_bars", n=e.kline_count)
+        except Exception as e:
+            raise JobError("backtest_failed", e=e)
+
+        result = run["result"]
+        metrics = result["metrics"]
+        curve = result.get("equity_curve", [])
+        equity = [pt.get("equity_close") for pt in curve]
+        series = [[_to_unix(pt.get("time")), pt.get("equity_close")] for pt in curve]
+        series = [x for x in series if x[0] is not None and isinstance(x[1], (int, float))]
+        ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        params = {
+            "symbol": run["display_symbol"], "route_symbols": run["route_symbols"],
+            "contract_version": run["route_version"], "timeframe": cfg["timeframe"],
+            "requested_start": cfg["start"], "requested_end": cfg["end"],
+            "actual_start": run["actual_start"], "actual_end": run["actual_end"],
+            "kline_count": run["kline_count"], "initial_cash": cfg["initial_cash"],
+            "leverage": cfg["leverage"], "effective_leverage": cfg["effective_leverage"],
+            "position_size_percent": cfg["position_size_percent"],
+            "fee_rate_percent": cfg["fee_rate_percent"], "slippage_percent": cfg["slippage_percent"],
+        }
+        record = run_history.build_run_record(
+            prompt=p.get("description") or "", strategy_code=code, market="crypto", params=params,
+            metrics=metrics, chart_file=None, timestamp_utc=ts_now,
+            summary=_summary_text(cfg, run, metrics), trades=result.get("trades", []), equity=equity,
+            robustness="", robustness_chart=None,
+            extra={
+                "thread_id": p.get("thread_id"), "thread_title": p.get("thread_title"),
+                "turn_text": p.get("turn_text"), "rules": p.get("rules"), "review": review,
+                "equity_series": series, "bh_return_pct": _buy_and_hold(prepared, run["data_index"]),
+                "robustness_pending": True,
+            },
+        )
+        path = run_history.save_run_record(record, output_dir=records.runs_dir())
+        job.run_id = records.run_id_of(path)
+        records.INFLIGHT[job.run_id] = {"done": 0, "total": None}
+        return path, prepared, engine_params, run
+
+    def _run_robustness(self, job, path, code, prepared, engine_params, run, cfg):
+        try:
+            record = run_history.load_run_record(path)
+            def progress(done, total):
+                records.INFLIGHT[job.run_id] = {"done": done, "total": total}
+                job.step("robustness", "running", {"key": "progress", "n": done, "total": total})
+
+            try:
+                report = run_full_analysis(
+                    code, run["display_symbol"], cfg["timeframe"], run["actual_start"], run["actual_end"],
+                    engine_params=engine_params, split_ratio=0.7, prepared=prepared,
+                    workers=suggest_workers(prepared), max_combos=ROBUSTNESS_MAX_COMBOS,
+                    progress=progress, should_stop=job.robust_stop.is_set)
+                text = robustness_view.to_text(report)
+                record["robustness"] = text
+                record["robustness_report"] = robustness_view.from_report(report, text)
+                job.step("robustness", "done", {"key": "done"})
+            except RobustnessCancelled:
+                record["robustness"] = "稳健性分析已手动停止"
+                record["robustness_report"] = {"available": False, "reason": "稳健性分析已手动停止", "reason_key": "stopped"}
+                job.step("robustness", "skipped", {"key": "stopped"})
+            except Exception as e:
+                traceback.print_exc()
+                record["robustness"] = f"稳健性分析失败：{e}"
+                record["robustness_report"] = {"available": False, "reason": f"稳健性分析失败：{e}"}
+                job.step("robustness", "error", str(e)[:200])
+            record["robustness_pending"] = False
+            run_history.save_run_record(record, file_path=path)
+        except Exception as e:
+            traceback.print_exc()
+            job.step("robustness", "error", f"写回记录失败：{e}")
+        finally:
+            records.INFLIGHT.pop(job.run_id, None)
+        job.status = "done"
