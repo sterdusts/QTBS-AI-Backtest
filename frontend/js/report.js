@@ -63,6 +63,7 @@ export async function renderReport(el, runId, opts = {}) {
     <div class="range-banner" hidden></div>
     <div class="kpis"></div>
     <div class="rp-insights"></div>
+    <div class="insight warn rp-note" hidden></div>
     <div class="chart-wrap" dir="ltr"></div>
     <div class="dock-resizer" title="${esc(t("rp.resize"))}"></div>
     <div class="dock">
@@ -88,13 +89,22 @@ export async function renderReport(el, runId, opts = {}) {
   // ---------- 主图 ----------
   let chart = null;
   const wrap = $(".chart-wrap");
-  const canChart = equity.length > 0 && bars.size > 0;
+  // 有带时间的权益曲线就画图；K 线只是锦上添花（本地缺数据、外部只交付了权益和成交时也要能看）
+  const canChart = equity.length > 0;
   if (canChart) {
     const initialCash = p.initial_cash || m.initial_cash || 1000;
     const onSelect = (from, to) => { setRange({ from, to }, "custom", false); toggleSelect(false); };
     chart = multi
-      ? createRunChart(wrap, { lines: symbols.filter((s) => bars.has(s)).map((s) => ({ symbol: s, bars: bars.get(s) })), equity, trades, initialCash, onSelect })
-      : createRunChart(wrap, { bars: bars.get(symbols[0]), equity, trades, initialCash, onSelect });
+      ? createRunChart(wrap, { lines: symbols.filter((s) => bars.get(s)?.length).map((s) => ({ symbol: s, bars: bars.get(s) })), equity, trades, initialCash, onSelect })
+      : createRunChart(wrap, { bars: bars.get(symbols[0]) || [], equity, trades, initialCash, onSelect });
+    const missing = symbols.filter((s) => !bars.get(s)?.length);
+    if (missing.length) {
+      const note = $(".rp-note");
+      note.hidden = false;
+      note.innerHTML = `${icon("alert")}<span>${esc(model.klineError && !model.klineNoReply
+        ? t("rp.noKline", { msg: model.klineError })
+        : t("rp.noKlineData", { symbols: missing.join(", ") }))}</span>`;
+    }
   } else {
     wrap.style.flex = "0 0 auto";
     wrap.style.minHeight = "0";
@@ -269,8 +279,11 @@ export async function renderReport(el, runId, opts = {}) {
       return;
     }
     const metricName = (r) => (r.key ? t(`metric.${r.key}`) : r.name);
+    // 外 / 内比值只在样本内为正时有意义（回撤两段都是负数，比值表示放大了几倍）。
+    // 样本内为负时两段都亏比值也是正数，例如 −26.6 / −18.7 = 1.42，会把变差读成变好
+    const ratioOk = (r) => isNum(r.ratio) && isNum(r.is) && (r.key === "max_drawdown_pct" ? r.is < 0 : r.is > 0);
     const ratioColor = (r) => {
-      if (!isNum(r.ratio) || r.key === "max_drawdown_pct" || r.key === "total_return_pct") return "var(--text-3)";
+      if (!ratioOk(r) || r.key === "max_drawdown_pct" || r.key === "total_return_pct") return "var(--text-3)";
       return r.ratio >= 0.7 ? "var(--green)" : r.ratio >= 0.4 ? "var(--warn)" : "var(--red)";
     };
     const flags = rb.red_flags?.length
@@ -279,11 +292,13 @@ export async function renderReport(el, runId, opts = {}) {
     const isoos = (rb.is_oos || []).map((r) => {
       const note = r.key === "total_return_pct" ? `<span class="muted" title="${esc(t("rb.note.totalTip"))}">${t("rb.note.total")}</span>`
         : r.key === "max_drawdown_pct" ? `<span class="muted">${t("rb.note.mdd")}</span>` : "";
-      const w = isNum(r.ratio) ? Math.max(0, Math.min(1.2, r.ratio)) / 1.2 * 100 : 0;
+      const ok = ratioOk(r);
+      const w = ok ? Math.max(0, Math.min(1.2, r.ratio)) / 1.2 * 100 : 0;
       const pctLike = r.key ? PCT_METRICS.has(r.key) : r.pct;
       const f = (v) => (pctLike ? fmtPct(v, 1, false) : fmtNum(v, 2));
+      const na = !ok && isNum(r.ratio) ? ` title="${esc(t("rb.ratioNA"))}"` : "";
       return `<tr><td>${esc(metricName(r))} ${note}</td><td class="r">${f(r.is)}</td><td class="r">${f(r.oos)}</td>
-        <td><div class="ratio"><div class="ratio-bar"><i style="width:${w}%;background:${ratioColor(r)}"></i></div><span class="num" style="width:36px;text-align:end">${fmtNum(r.ratio, 2)}</span></div></td></tr>`;
+        <td><div class="ratio"${na}><div class="ratio-bar"><i style="width:${w}%;background:${ratioColor(r)}"></i></div><span class="num${ok ? "" : " muted"}" style="width:36px;text-align:end">${ok ? fmtNum(r.ratio, 2) : "—"}</span></div></td></tr>`;
     }).join("");
 
     const agg = rb.wfo_agg || {};

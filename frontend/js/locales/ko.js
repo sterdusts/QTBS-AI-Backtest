@@ -146,4 +146,11 @@ export default {
   "settings.keyOk": "DeepSeek API 키가 설정되어 있습니다 (프로젝트의 .env 파일).",
   "settings.keyMissing": "<span style=\"color:var(--warn)\">DeepSeek API 키가 없습니다.</span> 프로젝트 폴더의 .env 파일에 <code>DEEPSEEK_API_KEY=키</code> 를 추가한 뒤 QTBS를 재시작하세요.",
   "settings.models": "생성 {gen} · 검토 {rev}", "settings.defaults": "기본 실행 설정", "settings.defaultsSub": "새 대화의 시작 설정입니다. 각 대화는 마지막 백테스트의 설정을 이어 씁니다.",
+  "ins.oosLost": "표본 내 연수익은 {is}인데 표본 외에서는 {oos}입니다. 새 데이터에서는 수익을 내지 못합니다.", "ins.oosLost.short": "표본 외 손실 전환",
+  "ins.oosNeg": "표본 내 연수익 {is}, 표본 외 {oos}로 두 구간 모두 손실입니다. 표본 내 값이 음수이면 외 / 내 비율은 의미가 없어 안정성의 근거가 되지 않습니다.", "ins.oosNeg.short": "두 구간 모두 손실",
+  "ins.oosFlip": "표본 내 연수익은 {is}인데 표본 외는 {oos}로 두 구간의 방향이 반대입니다. 표본 외 수익은 시장 흐름 덕일 가능성이 크며 전략이 안정적이라는 뜻은 아닙니다.", "ins.oosFlip.short": "표본 내외 방향 반대",
+  "rb.ratioNA": "표본 내 값이 0 이하이면 외 / 내 비율은 의미가 없어(두 구간 모두 손실이어도 비율은 양수) 표시하지 않습니다.",
+  "rp.noKline": "가격 데이터를 읽지 못했습니다({msg}). 차트에는 자산과 낙폭만 표시되며, 구간별 매수 후 보유 수익률은 계산할 수 없습니다.", "rp.noKlineData": "{symbols}의 가격 데이터를 가져오지 못했습니다. 차트에는 자산과 낙폭만 표시되며, 구간별 매수 후 보유 수익률은 계산할 수 없습니다.",
+  "cmp.diff": "이 기록들은 {what}이(가) 다릅니다.", "cmp.missing": "일부 기록에 {what}이(가) 없어 기준이 같은지 확인할 수 없습니다.", "cmp.noRank": "수익률과 낙폭을 직접 비교할 수 없으므로 '우수' 강조를 껐습니다. '매수 후 보유 대비' 행은 각 시장 자체의 등락을 뺀 값이라 참고할 수 있지만, 기간이 다르면 근사치일 뿐입니다.", "cmp.sentenceSep": " ",
+  "cmp.dim.symbol": "종목(벤치마크)", "cmp.dim.range": "기간", "cmp.dim.cost": "비용(수수료 / 슬리피지)", "cmp.sep": ", ", "cmp.vsHold": "매수 후 보유 대비",
 };

@@ -25,18 +25,22 @@ function equityFromDownsample(values, times, klineCount) {
 /**
  * @returns {Promise<{run, symbols:string[], bars:Map<string,number[][]>, equity:number[][], bh:number|null, klineError:string|null}>}
  */
-export async function loadRunModel(id) {
+export async function loadRunModel(id, { withBars = true } = {}) {
   const run = await api.run(id);
   const symbols = run.route_symbols?.length ? run.route_symbols : [run.symbol];
   const bars = new Map();
-  let klineError = null;
+  let klineError = null, klineNoReply = false;
   const hasCurve = (run.equity_series?.length || run.equity?.length) > 0;
-  if (hasCurve && run.timeframe && run.start) {
+  // 只要权益时：新记录自带带时间的权益和基准，不必拉 K 线（九年 4h K 线要好几秒）
+  const needBars = withBars || !run.equity_series?.length || run.bh_return_pct == null;
+  if (needBars && hasCurve && run.timeframe && run.start) {
     try {
       const res = await Promise.all(symbols.map((s) => api.kline(s, run.timeframe, run.start, run.end, run.market_data)));
       res.forEach((k, i) => bars.set(symbols[i], k.bars));
     } catch (e) {
       klineError = e.message;
+      // 没有状态码 = 请求没拿到回应。记录本身刚从同一个服务读到，这时说「连不上本地服务」是误导
+      klineNoReply = !e.status;
     }
   }
 
@@ -56,12 +60,12 @@ export async function loadRunModel(id) {
     }
     if (rets.length) bh = (rets.reduce((a, x) => a + x, 0) / rets.length) * 100;
   }
-  return { run, symbols, bars, equity, bh, klineError };
+  return { run, symbols, bars, equity, bh, klineError, klineNoReply };
 }
 
 /** 对比页用：只要权益（带时间），不要 K 线时也尽量不打 K 线接口 */
 export async function loadEquity(id) {
-  const m = await loadRunModel(id);
+  const m = await loadRunModel(id, { withBars: false });
   return { run: m.run, equity: m.equity, bh: m.bh };
 }
 

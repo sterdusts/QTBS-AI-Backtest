@@ -4,7 +4,8 @@ import { loadEquity } from "./runmodel.js";
 import { createCompareChart } from "./chart.js";
 import { icon } from "./icons.js";
 import { sparkline, toast } from "./ui.js";
-import { esc, fmtReturn, fmtPct, fmtNum, fmtHours, pnlClass } from "./format.js";
+import { esc, fmtReturn, fmtPct, fmtNum, fmtMult, fmtHours, pnlClass, parseTime } from "./format.js";
+import { oosVerdict, OOS_INSIGHT } from "./insights.js";
 import { t } from "./i18n.js";
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
@@ -13,8 +14,13 @@ const COLORS = ["--c1", "--c2", "--c3", "--c4"];
 function robustBadge(r) {
   if (!r.has_robustness) return '<span class="muted">—</span>';
   if (r.red_flags) return `<span class="badge danger">${t("runs.rb.flag")}</span>`;
-  if (isNum(r.oos_annual_ratio) && r.oos_annual_ratio < 0.5) {
-    return `<span class="badge warn" title="${esc(t("runs.rb.decayTip"))}">${t("runs.rb.decay", { pct: Math.round(r.oos_annual_ratio * 100) })}</span>`;
+  const v = oosVerdict({ is: r.oos_annual_is, oos: r.oos_annual_oos });
+  if (v?.kind === "weak") {
+    return `<span class="badge warn" title="${esc(t("runs.rb.decayTip"))}">${t("runs.rb.decay", { pct: v.pct })}</span>`;
+  }
+  if (v && OOS_INSIGHT[v.kind]?.[0] === "warn") {
+    const p = { is: fmtPct(v.is, 1), oos: fmtPct(v.oos, 1) };
+    return `<span class="badge warn" title="${esc(t(`ins.${OOS_INSIGHT[v.kind][1]}`, p))}">${t(`ins.${OOS_INSIGHT[v.kind][1]}.short`, p)}</span>`;
   }
   return `<span class="badge ok">${t("runs.rb.ok")}</span>`;
 }
@@ -117,10 +123,45 @@ export function renderRuns(view) {
   return { name: "runs", destroy() {} };
 }
 
+const BAR_SEC = { m: 60, h: 3600, d: 86400, w: 7 * 86400, M: 30 * 86400 };
+const barSec = (tf) => { const m = /^(\d+)([mhdwM])$/.exec(String(tf ?? "")); return m ? +m[1] * BAR_SEC[m[2]] : 0; };
+const numOrNaN = (v) => (v == null || v === "" ? NaN : Number(v));
+const spread = (xs) => Math.max(...xs) - Math.min(...xs);
+
+/**
+ * 几条记录的指标能不能直接比高低：基准（标的 + 现货/合约）、时间窗、成本口径（手续费 + 滑点）都一致才行。
+ * 时间窗按起点、终点分别比，各自的差不能超过 max(1 天, 最粗的一根 K 线, 窗口长度的 0.2%)：
+ * 容得下同一天先后跑到「今天」、4h / 1d 周期的终点差、九年窗口里数据晚更新一天；
+ * 一年窗口起点差七天（1.9%）就不算同窗。
+ * 缺字段不当作「一致」：两条都没写手续费时 NaN === NaN 的拼接会被误判为相同，这里单独标成缺失。
+ * @returns {{diff:string[], missing:string[]}} 维度：symbol / range / cost
+ */
+export function comparability(runs) {
+  const diff = [], missing = [];
+  const syms = runs.map((r) => (r.route_symbols?.length ? r.route_symbols : [r.params?.symbol ?? r.symbol]).filter(Boolean));
+  if (syms.some((s) => !s.length)) missing.push("symbol");
+  else if (new Set(runs.map((r, i) => `${[...syms[i]].sort().join("+")}|${r.market_data || "spot"}`)).size > 1) diff.push("symbol");
+
+  const starts = runs.map((r) => parseTime(r.params?.actual_start ?? r.start));
+  const ends = runs.map((r) => parseTime(r.params?.actual_end ?? r.end));
+  if ([...starts, ...ends].some((x) => x == null)) missing.push("range");
+  else {
+    const span = Math.min(...ends.map((e, i) => e - starts[i]));
+    const tol = Math.max(86400, 0.002 * span, ...runs.map((r) => barSec(r.params?.timeframe ?? r.timeframe)));
+    if (spread(starts) > tol || spread(ends) > tol) diff.push("range");
+  }
+
+  const costs = runs.map((r) => [numOrNaN(r.params?.fee_rate_percent ?? r.fee_rate_percent), numOrNaN(r.params?.slippage_percent ?? r.slippage_percent)]);
+  if (costs.some((c) => !c.every(Number.isFinite))) missing.push("cost");
+  else if (new Set(costs.map((c) => c.join("|"))).size > 1) diff.push("cost");
+  return { diff, missing };
+}
+
 export function renderCompare(view, ids) {
   view.innerHTML = `<div class="page"><div class="page-inner">
     <div class="page-head"><div><a href="#/runs" class="btn btn-ghost btn-sm back-link">${t("runs.back")}</a><h1>${t("cmp.title")}</h1><p>${t("cmp.sub")}</p></div></div>
     <div class="cmp-head"></div>
+    <div class="insight warn cmp-warn" hidden></div>
     <div class="card"><div class="cmp-chart" dir="ltr"></div></div>
     <div class="card table-card"><div style="overflow:auto"><table class="tbl" data-table></table></div></div>
   </div></div>`;
@@ -161,10 +202,27 @@ export function renderCompare(view, ids) {
     if (series.length) chart = createCompareChart(chartBox, series);
     else chartBox.innerHTML = `<div class="empty">${t("cmp.noCurve")}</div>`;
 
-    // 指标行：更好的那个高亮；参数行：不同的高亮
+    // 指标行：更好的那个高亮（仅在可比时）；参数行：不同的高亮
+    const cmp = runs.length > 1 ? comparability(runs) : { diff: [], missing: [] };
+    const issues = [...cmp.diff, ...cmp.missing];
+    if (issues.length) {
+      const what = (ks) => ks.map((k) => t(`cmp.dim.${k}`)).join(t("cmp.sep"));
+      const warn = view.querySelector(".cmp-warn");
+      warn.hidden = false;
+      warn.innerHTML = `${icon("alert")}<span>${[
+        cmp.diff.length ? t("cmp.diff", { what: what(cmp.diff) }) : "",
+        cmp.missing.length ? t("cmp.missing", { what: what(cmp.missing) }) : "",
+        t("cmp.noRank"),
+      ].filter(Boolean).join(t("cmp.sentenceSep"))}</span>`;
+    }
+    const vsHold = (r) => {
+      const ret = r.metrics?.total_return_pct, bh = r.bh_return_pct;
+      return isNum(ret) && isNum(bh) && bh > -100 ? (1 + ret / 100) / (1 + bh / 100) : null;
+    };
     const M = [
       ["kpi.total", (r) => r.metrics?.total_return_pct, (v) => fmtReturn(v).main, 1],
       ["kpi.hold", (r) => r.bh_return_pct, (v) => fmtReturn(v).main, 0],
+      ["cmp.vsHold", vsHold, (v) => fmtMult(v), 1],
       ["kpi.annual", (r) => r.metrics?.annual_return_pct, (v) => fmtPct(v, 1), 1],
       ["kpi.mdd", (r) => r.metrics?.max_drawdown_pct, (v) => fmtPct(v, 1), 1],
       ["kpi.sharpe", (r) => r.metrics?.sharpe_ratio, (v) => fmtNum(v, 2), 1],
@@ -184,7 +242,7 @@ export function renderCompare(view, ids) {
     const metricRows = M.map(([key, get, fmt, better]) => {
       const vals = runs.map(get);
       const finite = vals.filter(isNum);
-      const best = better === 0 || finite.length < 2 ? null : better > 0 ? Math.max(...finite) : Math.min(...finite);
+      const best = issues.length || better === 0 || finite.length < 2 ? null : better > 0 ? Math.max(...finite) : Math.min(...finite);
       return `<tr><td class="muted">${t(key)}</td>${vals.map((v) => `<td class="r">${isNum(v) && v === best ? `<span class="best">${fmt(v)}</span>` : fmt(v)}</td>`).join("")}</tr>`;
     }).join("");
     const paramRows = P.map(([key, get]) => {

@@ -146,4 +146,11 @@ export default {
   "settings.keyOk": "DeepSeek API キーは設定済みです（プロジェクトの .env ファイル）。",
   "settings.keyMissing": "<span style=\"color:var(--warn)\">DeepSeek API キーが未設定です。</span>プロジェクトフォルダの .env ファイルに <code>DEEPSEEK_API_KEY=キー</code> を書いて、QTBS を再起動してください。",
   "settings.models": "生成 {gen} · レビュー {rev}", "settings.defaults": "既定の実行設定", "settings.defaultsSub": "新しい会話の初期設定です。各会話は直前のバックテストの設定を引き継ぎます。",
+  "ins.oosLost": "サンプル内の年率は {is} ですが、サンプル外では {oos} です。新しいデータでは利益が出ていません。", "ins.oosLost.short": "サンプル外で損失",
+  "ins.oosNeg": "サンプル内の年率 {is}、サンプル外 {oos} で、どちらの期間も損失です。サンプル内がマイナスのとき外 / 内の比率は意味を持たず、安定の根拠にはなりません。", "ins.oosNeg.short": "両期間とも損失",
+  "ins.oosFlip": "サンプル内の年率 {is} に対し、サンプル外は {oos} で、2 つの期間の向きが逆です。サンプル外の利益は相場によるものである可能性が高く、戦略が安定しているとはいえません。", "ins.oosFlip.short": "内外で向きが逆",
+  "rb.ratioNA": "サンプル内の値が 0 以下のとき外 / 内の比率は意味を持たないため（両期間とも損失でも比率は正になる）、表示していません。",
+  "rp.noKline": "価格データを読めませんでした（{msg}）。チャートには資産とドローダウンだけを表示し、区間のバイ＆ホールド収益は計算できません。", "rp.noKlineData": "{symbols} の価格データを取得できませんでした。チャートには資産とドローダウンだけを表示し、区間のバイ＆ホールド収益は計算できません。",
+  "cmp.diff": "これらの記録は{what}が異なります。", "cmp.missing": "一部の記録に{what}がなく、条件が同じか確認できません。", "cmp.noRank": "リターンやドローダウンを単純に比べられないため、「優位」のハイライトはオフにしました。「バイ＆ホールド比」の行は各相場そのものの値動きを差し引いた値なので参考になりますが、期間が異なる場合は近似にすぎません。", "cmp.sentenceSep": "",
+  "cmp.dim.symbol": "銘柄（ベンチマーク）", "cmp.dim.range": "期間", "cmp.dim.cost": "コスト（手数料・スリッページ）", "cmp.sep": "、", "cmp.vsHold": "バイ＆ホールド比",
 };

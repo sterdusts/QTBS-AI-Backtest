@@ -79,6 +79,10 @@ def _code_symbols(code: str) -> bool:
     return bool(re.search(r"^\s*SYMBOLS\s*=", code or "", re.M))
 
 
+def _pos(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+
+
 def _spark(rec: dict) -> list:
     eq = rec.get("equity") or []
     step = max(1, len(eq) // 80)
@@ -126,7 +130,11 @@ def summarize(rec: dict, run_id: str) -> dict:
         "has_robustness": bool(rb and rb.get("available")),
         "robustness_pending": bool(rec.get("robustness_pending")),   # 原始标记；读取时再结合 INFLIGHT
         "red_flags": len(rb.get("red_flags", [])) if rb and rb.get("available") else 0,
-        "oos_annual_ratio": ann.get("ratio") if ann else None,
+        # 外 / 内比值只在样本内年化为正时有意义：两段都亏时比值也是正数，会把变差读成稳定。
+        # 判读一律看下面两个原值，比值只在有意义时给出
+        "oos_annual_ratio": ann.get("ratio") if ann and _pos(ann.get("is")) else None,
+        "oos_annual_is": ann.get("is") if ann else None,
+        "oos_annual_oos": ann.get("oos") if ann else None,
         "review_score": review.get("match_score"),
         "prompt_head": prompt[:120],
         "turn_text": rec.get("turn_text") or "",

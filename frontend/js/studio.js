@@ -25,7 +25,7 @@ const RUNNING = ["queued", "running"];
 const turnText = (s) => (s && s.startsWith("@@") ? t(`turn.${s.slice(2)}`) : s);
 
 function insightsOf(r) {
-  const rb = r.has_robustness ? { red_flags: r.red_flags ? ["x"] : [], is_oos: isNum(r.oos_annual_ratio) ? [{ key: "annual_return_pct", ratio: r.oos_annual_ratio }] : [] } : null;
+  const rb = r.has_robustness ? { red_flags: r.red_flags ? ["x"] : [], is_oos: isNum(r.oos_annual_is) ? [{ key: "annual_return_pct", is: r.oos_annual_is, oos: r.oos_annual_oos }] : [] } : null;
   return buildInsights(r, { bh: r.bh_return_pct, leverage: r.leverage, robustness: rb });
 }
 
@@ -52,7 +52,7 @@ function runContext(r) {
     `symbol ${r.symbol}, timeframe ${r.timeframe}, range ${String(r.start || "").slice(0, 10)} -> ${String(r.end || "").slice(0, 10)}, leverage ${r.leverage}x`,
     `total return ${fmtPct(r.total_return_pct, 1)}, annual ${fmtPct(r.annual_return_pct, 1)}, max drawdown ${fmtPct(r.max_drawdown_pct, 1)}, sharpe ${fmtNum(r.sharpe_ratio, 2)}, trades ${r.trade_count ?? "-"}, win rate ${fmtPct(r.net_win_rate, 1, false)}`,
     isNum(r.bh_return_pct) ? `buy and hold over the same period ${fmtPct(r.bh_return_pct, 1)}` : "",
-    r.has_robustness ? `robustness: out-of-sample / in-sample annual return = ${fmtNum(r.oos_annual_ratio, 2)}, overfitting red flags ${r.red_flags}` : "",
+    r.has_robustness ? `robustness: annual return in-sample ${fmtPct(r.oos_annual_is, 1)}, out-of-sample ${fmtPct(r.oos_annual_oos, 1)}, overfitting red flags ${r.red_flags}` : "",
   ].filter(Boolean).join("\n");
 }
 
