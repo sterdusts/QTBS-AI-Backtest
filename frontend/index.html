@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QTBS</title>
+  <script>
+    // 首帧前就定好主题与书写方向，避免闪烁（逻辑与 js/theme.js、js/i18n.js 一致）
+    (function () {
+      var pref = "system", ud = "intl", lang = "";
+      try {
+        pref = localStorage.getItem("qtbs.theme") || "system";
+        ud = localStorage.getItem("qtbs.updown") || "intl";
+        lang = localStorage.getItem("qtbs.lang") || "";
+      } catch (e) {}
+      var dark = pref === "dark" || (pref === "system" && window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      document.documentElement.dataset.updown = ud;
+      if (!lang) lang = (navigator.language || "zh").slice(0, 2).toLowerCase();
+      if (lang === "ar") document.documentElement.dir = "rtl";
+    })();
+  </script>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="#/studio">
+        <span class="brand-mark" aria-hidden="true"><svg class="logo" viewBox="200 180 840 840"><g class="logo-ink"><path d="M422 426H605L430 798H251Z"/><path d="M479 363h20v63h-20zM337 798h20v60h-20z"/><path d="M835 572H989L833 909H674Z"/><path d="M898 513h20v59h-20zM746 909h20v58h-20z"/></g><path class="logo-arrow" d="M367 998Q600 600 783 298L722 298L966 201Q820 560 574 998Z"/></svg></span>
+        <span>QTBS</span>
+      </a>
+      <nav class="nav" id="nav">
+        <a href="#/studio" data-route="studio" data-i18n="nav.studio"></a>
+        <a href="#/runs" data-route="runs" data-i18n="nav.runs"></a>
+        <a href="#/data" data-route="data" data-i18n="nav.data"></a>
+        <a href="#/settings" data-route="settings" data-i18n="nav.settings"></a>
+      </nav>
+      <div class="topbar-right">
+        <a class="chip" id="data-chip" href="#/data"></a>
+        <label class="lang-pick" id="lang-pick">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          <select id="lang-select"></select>
+        </label>
+        <button class="btn btn-ghost icon-btn" id="theme-toggle" type="button"></button>
+      </div>
+    </header>
+    <main class="view" id="view"></main>
+  </div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script src="vendor/lightweight-charts.standalone.production.js"></script>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

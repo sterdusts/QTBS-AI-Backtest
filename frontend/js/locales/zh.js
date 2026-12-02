@@ -146,4 +146,11 @@ export default {
   "settings.keyOk": "DeepSeek API Key 已配置（在项目根目录的 .env 里）。",
   "settings.keyMissing": "<span style=\"color:var(--warn)\">还没有配置 DeepSeek API Key。</span>在项目根目录的 .env 文件里写 <code>DEEPSEEK_API_KEY=你的key</code>，然后重启 QTBS。",
   "settings.models": "生成 {gen} · 审查 {rev}", "settings.defaults": "默认运行配置", "settings.defaultsSub": "新会话的起始配置。每个会话会沿用它上一次回测的配置。",
+  "ins.oosLost": "样本内年化 {is}，样本外变成 {oos}：换到新数据上就不赚钱了。", "ins.oosLost.short": "样本外转亏",
+  "ins.oosNeg": "样本内年化 {is}，样本外 {oos}：两段都不赚钱。样本内为负时「外 / 内」比值没有意义，不能当作稳定的证据。", "ins.oosNeg.short": "样本内外都亏",
+  "ins.oosFlip": "样本内年化 {is}，样本外却是 {oos}：两段方向相反，样本外的盈利更可能来自行情，不代表策略稳定。", "ins.oosFlip.short": "样本内外方向相反",
+  "rb.ratioNA": "样本内为零或为负时，外 / 内比值没有意义（两段都亏时比值也是正数），所以不显示。",
+  "rp.noKline": "K 线读取失败（{msg}），图里只画权益和回撤，区间的买入持有收益也算不出来。", "rp.noKlineData": "没能拿到 {symbols} 的 K 线，图里只画权益和回撤，区间的买入持有收益也算不出来。",
+  "cmp.diff": "这几条记录的{what}不一样。", "cmp.missing": "有记录缺少{what}，没法确认口径一致。", "cmp.noRank": "收益、回撤这些指标不能直接比高低，已关闭「较优」高亮。「相对买入持有」一行扣掉了各自行情的涨跌，可以参考，但时间窗不同时也只是近似。", "cmp.sentenceSep": "",
+  "cmp.dim.symbol": "标的（基准）", "cmp.dim.range": "时间窗", "cmp.dim.cost": "成本（手续费 / 滑点）", "cmp.sep": "、", "cmp.vsHold": "相对买入持有",
 };

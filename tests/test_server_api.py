@@ -177,6 +177,22 @@ def test_robustness_failure_text_is_unavailable():
     assert robustness_view.from_text("稳健性分析失败：boom")["available"] is False
 
 
+def test_summary_hides_oos_ratio_when_in_sample_not_positive():
+    # 两段都亏时外/内比值是正数（−26.6 / −18.7 = 1.42），会被读成「没有衰减」；
+    # 摘要只在样本内为正时给比值，判读一律用原值
+    row = {"name": "年化收益", "key": "annual_return_pct", "is": -18.7, "oos": -26.6, "ratio": 1.4225}
+    rec = {"params": {"symbol": "BTCUSDT"}, "metrics": {},
+           "robustness_report": {"available": True, "red_flags": [], "is_oos": [row]}}
+    s = records.summarize(rec, "run_x")
+    assert s["oos_annual_ratio"] is None
+    assert (s["oos_annual_is"], s["oos_annual_oos"]) == (-18.7, -26.6)
+
+    row.update({"is": 20.0, "oos": 10.0, "ratio": 0.5})
+    s = records.summarize(rec, "run_x")
+    assert s["oos_annual_ratio"] == 0.5
+    assert (s["oos_annual_is"], s["oos_annual_oos"]) == (20.0, 10.0)
+
+
 # ---------------------------------------------------------------- 后台任务（真实引擎 + 合成数据）
 
 def test_rerun_job_pipeline_end_to_end(client, runs_dir, monkeypatch):

@@ -146,4 +146,11 @@ export default {
   "settings.keyOk": "DeepSeek API key is configured (in the project's .env file).",
   "settings.keyMissing": "<span style=\"color:var(--warn)\">No DeepSeek API key yet.</span> Add <code>DEEPSEEK_API_KEY=your-key</code> to the .env file in the project folder, then restart QTBS.",
   "settings.models": "Generate {gen} · Review {rev}", "settings.defaults": "Default run settings", "settings.defaultsSub": "Starting settings for new conversations. Each conversation keeps the settings of its last backtest.",
+  "ins.oosLost": "In-sample annual return is {is}, but {oos} out of sample: it stops making money on new data.", "ins.oosLost.short": "Loses money OOS",
+  "ins.oosNeg": "Annual return is {is} in-sample and {oos} out of sample: it loses money in both. The OOS / IS ratio means nothing when in-sample is negative, so it is no evidence of stability.", "ins.oosNeg.short": "Loses in both samples",
+  "ins.oosFlip": "In-sample annual return is {is}, yet {oos} out of sample: the two periods point opposite ways. The out-of-sample gain more likely comes from the market than from a stable edge.", "ins.oosFlip.short": "IS and OOS disagree",
+  "rb.ratioNA": "The OOS / IS ratio means nothing when the in-sample value is zero or negative (two losses still give a positive ratio), so it is hidden.",
+  "rp.noKline": "Couldn't read price data ({msg}). The chart shows equity and drawdown only, and range buy & hold returns are unavailable.", "rp.noKlineData": "Couldn't get price data for {symbols}. The chart shows equity and drawdown only, and range buy & hold returns are unavailable.",
+  "cmp.diff": "These runs differ in {what}.", "cmp.missing": "Some runs are missing {what}, so the basis can't be confirmed.", "cmp.noRank": "Returns and drawdowns can't be ranked directly, so best-value highlighting is off. The “vs buy & hold” row removes each market's own move and is a fairer reference, though only approximate when the time windows differ.", "cmp.sentenceSep": " ",
+  "cmp.dim.symbol": "symbol (benchmark)", "cmp.dim.range": "time window", "cmp.dim.cost": "costs (fees / slippage)", "cmp.sep": ", ", "cmp.vsHold": "vs buy & hold",
 };

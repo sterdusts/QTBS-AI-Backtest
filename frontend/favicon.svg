@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="200 180 840 840">
+  <style>
+    .ink { fill: #0b1530; }
+    .arrow { fill: #0057ff; }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #e7eaf0; }
+      .arrow { fill: #4d84ff; }
+    }
+  </style>
+  <g class="ink">
+    <path d="M422 426H605L430 798H251Z"/>
+    <path d="M479 363h20v63h-20zM337 798h20v60h-20z"/>
+    <path d="M835 572H989L833 909H674Z"/>
+    <path d="M898 513h20v59h-20zM746 909h20v58h-20z"/>
+  </g>
+  <path class="arrow" d="M367 998Q600 600 783 298L722 298L966 201Q820 560 574 998Z"/>
+</svg>

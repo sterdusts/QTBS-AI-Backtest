@@ -1,6 +1,7 @@
-// 报告主图：价格 / 策略权益 vs 买入持有 / 回撤，三层共用一条时间轴（天然联动）。
+// 报告主图：价格 / 策略权益 vs 买入持有 / 回撤，三个分格共用一条时间轴（天然联动）。
 // 单标的画 K 线 + 买卖点；多标的组合画各标的归一化收盘价（起点 = 1）。
-// 用 lightweight-charts 4.x 的「叠加价格轴 + scaleMargins」把三层摞在一张图里。
+// 用 lightweight-charts 5.x 的分格（pane）：每格有自己的价格轴，刻度只占本格高度，
+// 十字光标的读数也跟着所在的格（4.x 只能把三层叠在一条价格轴上，价格刻度会贯穿全图）。
 import { cssVar, alpha } from "./theme.js";
 import { fmtTime, fmtNum, fmtMoney, fmtPct, parseTime } from "./format.js";
 import { t, getLang } from "./i18n.js";
@@ -12,10 +13,12 @@ const LWC = window.LightweightCharts;
 const noLib = () => `<div class="empty">${t("chart.noLib")}</div>`;
 const LINE_COLORS = ["--c1", "--c2", "--c3", "--c4"];
 
-const PANES = {
-  price: { top: 0.04, bottom: 0.40 },
-  eq: { top: 0.63, bottom: 0.13 },
-  dd: { top: 0.90, bottom: 0.0 },
+// 各分格的高度比例，以及格内的上下留白（占本格高度的比例）
+const STRETCH = { price: 6, eq: 3, dd: 1.8 };
+const MARGINS = {
+  price: { top: 0.08, bottom: 0.04 },
+  eq: { top: 0.2, bottom: 0.06 },
+  dd: { top: 0.2, bottom: 0.04 },
 };
 
 function priceFmt(p) {
@@ -24,6 +27,25 @@ function priceFmt(p) {
   if (a >= 1) return p.toFixed(2);
   return p.toPrecision(4);
 }
+// formatter 用于十字光标读数（精确）；ticks 收到整列刻度值，返回坐标轴上显示的文字（简短）
+const fmt = (formatter, ticks, minMove = 0.01) => ({ type: "custom", formatter, minMove, tickmarksFormatter: ticks });
+// 小数位取「让每个刻度文字都不重复」的最少位数：放大后刻度间距变小，固定 0 位会出现 −3% −3% −4%
+function distinct(ps, f) {
+  for (let d = 0; d <= 3; d++) {
+    const out = ps.map((p) => f(p, d));
+    if (new Set(out).size === out.length) return out;
+  }
+  return ps.map((p) => f(p, 3));
+}
+// 去掉小数末尾的 0：4.00万 → 4万，2.50万 → 2.5万（只动最后一个数字段，单位保留）
+const trimZeros = (s) => s.replace(/(\.\d*?[1-9])0+(?=\D*$)|\.0+(?=\D*$)/, "$1");
+const tickPrice = (ps) => ps.map((p) => (Math.abs(p) >= 1000 ? Math.round(p).toLocaleString("en-US") : priceFmt(p)));
+const moneyFmt = (p) => fmtMoney(p);                                         // 权益：与图例一致（大数用 万 / K 等单位）
+const tickMoney = (ps) => distinct(ps, (p, d) => trimZeros(fmtMoney(p, d))); // 刻度：4万 而不是 4.00万
+const ddFmt = (p) => fmtPct(p, 1, false);                                    // 回撤：−32.1%
+const tickDd = (ps) => distinct(ps, (p, d) => fmtPct(p, d, false));          // 刻度：−30%，放大后 −2.5%
+const multFmt = (p) => "×" + fmtNum(p, 2);                                   // 组合：各标的归一化走势
+const tickMult = (ps) => distinct(ps, (p, d) => "×" + fmtNum(p, Math.max(2, d)));
 
 // 在升序数组里找 ≤ x 的最后一个下标
 function floorIdx(arr, x, key = (v) => v) {
@@ -39,17 +61,40 @@ function floorIdx(arr, x, key = (v) => v) {
  * @param {HTMLElement} wrap .chart-wrap
  * @param {{bars?:number[][], lines?:{symbol:string,bars:number[][]}[], equity:number[][], trades:object[],
  *          initialCash:number, onSelect:(from:number,to:number)=>void}} opts
- *   bars：单标的 K 线 [[t,o,h,l,c,v]]；lines：多标的（组合）各自的 K 线
+ *   bars：单标的 K 线 [[t,o,h,l,c,v]]；lines：多标的（组合）各自的 K 线。
+ *   两者都没有数据时只画权益和回撤两格（买卖点标在权益线上），时间轴取权益的时间点。
  */
 export function createRunChart(wrap, { bars, lines, equity, trades, initialCash, onSelect }) {
   if (!LWC) { wrap.innerHTML = noLib(); return null; }
-  const multi = Array.isArray(lines) && lines.length > 0;
+
+  // ---- 数据 ----
+  const t0 = equity.length ? equity[0][0] : -Infinity;
+  const t1 = equity.length ? equity[equity.length - 1][0] : Infinity;
+  const inRange = (b) => b[0] >= t0 && b[0] <= t1;
+
+  let candles = [], lineSets = [];
+  if (Array.isArray(lines) && lines.length) {
+    lineSets = lines.map((l, i) => {
+      const b = (l.bars || []).filter(inRange);
+      const base = b.length ? b[0][1] || b[0][4] : 1;
+      return { symbol: l.symbol, colorVar: LINE_COLORS[i % LINE_COLORS.length], bars: b,
+        data: b.map((x) => ({ time: x[0], value: x[4] / base })), times: b.map((x) => x[0]) };
+    }).filter((l) => l.bars.length);
+  } else {
+    const kb = (bars || []).filter(inRange);
+    candles = kb.map((b) => ({ time: b[0], open: b[1], high: b[2], low: b[3], close: b[4] }));
+  }
+  const multi = lineSets.length > 0;
+  const hasPrice = multi || candles.length > 0;
+  const PANE = hasPrice ? { price: 0, eq: 1, dd: 2 } : { eq: 0, dd: 1 };
+  const times = multi ? [...new Set(lineSets.flatMap((l) => l.times))].sort((a, b) => a - b)
+    : hasPrice ? candles.map((c) => c.time) : equity.map((e) => e[0]);
+  if (!times.length) { wrap.innerHTML = `<div class="empty">${t("chart.noBars")}</div>`; return null; }
+
   wrap.innerHTML = `
     <div class="chart-host"></div>
     <div class="chart-legend"></div>
-    <div class="pane-sep" data-sep="eq"></div>
-    <div class="pane-label" data-pane="eq"><span><i style="border-color:var(--accent)"></i>${t("chart.equity")}</span><span><i style="border-color:var(--text-3);border-top-style:dashed"></i>${multi ? t("kpi.ewHold") : t("kpi.hold")}</span><span class="scale-tag"></span></div>
-    <div class="pane-sep" data-sep="dd"></div>
+    <div class="pane-label" data-pane="eq"><span><i style="border-color:var(--accent)"></i>${t("chart.equity")}</span>${hasPrice ? `<span><i style="border-color:var(--text-3);border-top-style:dashed"></i>${multi ? t("kpi.ewHold") : t("kpi.hold")}</span>` : ""}<span class="scale-tag"></span></div>
     <div class="pane-label" data-pane="dd">${t("chart.drawdown")}</div>
     <div class="sel-layer"><div class="sel-band" hidden></div></div>`;
   const host = wrap.querySelector(".chart-host");
@@ -59,27 +104,6 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
   const markerTag = document.createElement("span");
   markerTag.className = "muted";
 
-  // ---- 数据 ----
-  const t0 = equity.length ? equity[0][0] : -Infinity;
-  const t1 = equity.length ? equity[equity.length - 1][0] : Infinity;
-  const inRange = (b) => b[0] >= t0 && b[0] <= t1;
-
-  let times, candles = [], lineSets = [];
-  if (multi) {
-    lineSets = lines.map((l, i) => {
-      const b = l.bars.filter(inRange);
-      const base = b.length ? b[0][1] || b[0][4] : 1;
-      return { symbol: l.symbol, colorVar: LINE_COLORS[i % LINE_COLORS.length], bars: b,
-        data: b.map((x) => ({ time: x[0], value: x[4] / base })), times: b.map((x) => x[0]) };
-    });
-    times = [...new Set(lineSets.flatMap((l) => l.times))].sort((a, b) => a - b);
-  } else {
-    const kb = (bars || []).filter(inRange);
-    candles = kb.map((b) => ({ time: b[0], open: b[1], high: b[2], low: b[3], close: b[4] }));
-    times = candles.map((c) => c.time);
-  }
-  if (!times.length) { wrap.innerHTML = `<div class="empty">${t("chart.noBars")}</div>`; return null; }
-
   // 买入持有：单标的 = 首根开盘买入；组合 = 各标的归一化收盘价的等权平均
   const bhData = [];
   if (multi) {
@@ -87,7 +111,7 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
       const vals = lineSets.map((l) => { const i = floorIdx(l.times, tm); return i >= 0 ? l.data[i].value : null; }).filter((v) => v != null);
       if (vals.length) bhData.push({ time: tm, value: initialCash * vals.reduce((a, x) => a + x, 0) / vals.length });
     }
-  } else {
+  } else if (hasPrice) {
     const closeAt = new Map(candles.map((c) => [c.time, c.close]));
     const base = candles[0].open || candles[0].close;
     for (const [tm] of equity) if (closeAt.has(tm)) bhData.push({ time: tm, value: initialCash * closeAt.get(tm) / base });
@@ -97,45 +121,56 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
   const ddData = equity.map(([tm, v]) => { peak = Math.max(peak, v); return { time: tm, value: peak > 0 ? (v / peak - 1) * 100 : 0 }; });
   const snap = (tm) => { const i = floorIdx(times, tm); return i >= 0 ? times[i] : null; };
 
-  // ---- 图表 ----
+  // ---- 图表：每个分格一条右侧价格轴 ----
   const chart = LWC.createChart(host, {
     autoSize: true,
-    layout: { fontFamily: getComputedStyle(document.body).fontFamily, fontSize: 11 },
-    rightPriceScale: { borderVisible: false, mode: LWC.PriceScaleMode.Logarithmic, scaleMargins: PANES.price },
+    // 分格高度不开放拖动：格标签按分格高度定位，拖动后没有事件可以跟着改
+    layout: { fontFamily: getComputedStyle(document.body).fontFamily, fontSize: 11, panes: { enableResize: false } },
+    rightPriceScale: { borderVisible: false },
     // 默认 minBarSpacing=0.5px 时上万根 K 线塞不进一屏，fitContent 只能显示最后一段
     timeScale: { borderVisible: false, timeVisible: true, secondsVisible: false, rightOffset: 6, minBarSpacing: 0.01 },
     crosshair: { mode: LWC.CrosshairMode.Normal },
-    localization: { locale: chartLocale(), timeFormatter: (s) => fmtTime(s), priceFormatter: priceFmt },
+    localization: { locale: chartLocale(), timeFormatter: (s) => fmtTime(s) },
   });
   let cS = null;
   const lineSeries = [];
   if (multi) {
     for (const l of lineSets) {
-      const s = chart.addLineSeries({ priceScaleId: "right", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+      const s = chart.addSeries(LWC.LineSeries, { lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false, priceFormat: fmt(multFmt, tickMult, 0.0001) }, PANE.price);
       s.setData(l.data);
       lineSeries.push({ s, colorVar: l.colorVar });
     }
-  } else {
-    cS = chart.addCandlestickSeries({ priceScaleId: "right", borderVisible: false, priceLineVisible: false });
+  } else if (hasPrice) {
+    cS = chart.addSeries(LWC.CandlestickSeries, { borderVisible: false, priceLineVisible: false, priceFormat: fmt(priceFmt, tickPrice, 1e-8) }, PANE.price);
     cS.setData(candles);
   }
-  const eqS = chart.addLineSeries({ priceScaleId: "eq", lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerRadius: 3 });
-  const bhS = chart.addLineSeries({ priceScaleId: "eq", lineWidth: 1, lineStyle: LWC.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
-  const ddS = chart.addBaselineSeries({ priceScaleId: "dd", baseValue: { type: "price", price: 0 }, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
-  chart.priceScale("eq").applyOptions({ scaleMargins: PANES.eq, mode: LWC.PriceScaleMode.Logarithmic });
-  chart.priceScale("dd").applyOptions({ scaleMargins: PANES.dd });
+  const eqS = chart.addSeries(LWC.LineSeries, { lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerRadius: 3, priceFormat: fmt(moneyFmt, tickMoney) }, PANE.eq);
+  const bhS = hasPrice ? chart.addSeries(LWC.LineSeries, { lineWidth: 1, lineStyle: LWC.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, priceFormat: fmt(moneyFmt, tickMoney) }, PANE.eq) : null;
+  const ddS = chart.addSeries(LWC.BaselineSeries, { baseValue: { type: "price", price: 0 }, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, priceFormat: fmt(ddFmt, tickDd) }, PANE.dd);
   eqS.setData(eqData);
-  bhS.setData(bhData);
+  bhS?.setData(bhData);
   ddS.setData(ddData);
 
-  // ---- 买卖点（仅单标的）：全景时几百个点会糊成一片，可见 K 线超过阈值就只画聚焦的那一笔 ----
+  const priceS = cS || lineSeries[0]?.s || null;
+  priceS?.priceScale().applyOptions({ scaleMargins: MARGINS.price, mode: LWC.PriceScaleMode.Logarithmic });
+  eqS.priceScale().applyOptions({ scaleMargins: MARGINS.eq, mode: LWC.PriceScaleMode.Logarithmic });
+  ddS.priceScale().applyOptions({ scaleMargins: MARGINS.dd });
+  const panes = chart.panes();
+  if (hasPrice) panes[PANE.price].setStretchFactor(STRETCH.price);
+  panes[PANE.eq].setStretchFactor(STRETCH.eq);
+  panes[PANE.dd].setStretchFactor(STRETCH.dd);
+
+  // ---- 买卖点（单标的画在 K 线上，没有 K 线时画在权益线上；组合不画）：
+  // 全景时几百个点会糊成一片，可见点数超过阈值就只画聚焦的那一笔 ----
+  const markS = cS || (hasPrice ? null : eqS);
+  const markApi = markS ? LWC.createSeriesMarkers(markS, []) : null;
   let focusIdx = null;
   const MARKER_MAX_BARS = 1600;
   let dense = true;
   function markers() {
-    if (!cS) return;
+    if (!markApi) return;
     const up = cssVar("--up"), down = cssVar("--down"), acc = cssVar("--accent");
-    if (dense && (focusIdx == null || focusIdx < 0)) { cS.setMarkers([]); return; }
+    if (dense && (focusIdx == null || focusIdx < 0)) { markApi.setMarkers([]); return; }
     const ms = [];
     trades.forEach((tr, i) => {
       if (dense && i !== focusIdx) return;
@@ -147,21 +182,22 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
       if (xt != null) ms.push({ time: xt, position: long ? "aboveBar" : "belowBar", shape: "circle", color: f ? acc : pnl >= 0 ? up : down, size: f ? 1.5 : 0.6, text: f ? `${t("chart.close")} ${fmtPct(tr.net_pnl_pct ?? tr.pnl_pct, 1)}` : "" });
     });
     ms.sort((a, b) => a.time - b.time);
-    cS.setMarkers(ms);
+    markApi.setMarkers(ms);
   }
 
   function applyTheme() {
     const surface = cssVar("--surface"), t3 = cssVar("--text-3"), grid = cssVar("--chart-grid");
     const up = cssVar("--up"), down = cssVar("--down"), acc = cssVar("--accent"), border = cssVar("--border-strong");
     chart.applyOptions({
-      layout: { background: { type: "solid", color: surface }, textColor: t3 },
+      layout: { background: { type: "solid", color: surface }, textColor: t3,
+        panes: { separatorColor: cssVar("--border"), separatorHoverColor: alpha(acc, 0.2) } },
       grid: { vertLines: { color: grid }, horzLines: { color: grid } },
       crosshair: { vertLine: { color: border, labelBackgroundColor: cssVar("--text-2") }, horzLine: { color: border, labelBackgroundColor: cssVar("--text-2") } },
     });
     cS?.applyOptions({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down });
     lineSeries.forEach(({ s, colorVar }) => s.applyOptions({ color: cssVar(colorVar) }));
     eqS.applyOptions({ color: acc });
-    bhS.applyOptions({ color: t3 });
+    bhS?.applyOptions({ color: t3 });
     ddS.applyOptions({
       topLineColor: "rgba(0,0,0,0)", topFillColor1: "rgba(0,0,0,0)", topFillColor2: "rgba(0,0,0,0)",
       bottomLineColor: alpha(down, 0.9), bottomFillColor1: alpha(down, 0.12), bottomFillColor2: alpha(down, 0.4),
@@ -185,13 +221,14 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
         const i = floorIdx(l.times, tm);
         return `<span><i class="legend-dot" style="background:var(${l.colorVar})"></i> ${l.symbol.replace("USDT", "")} <b>${i >= 0 ? "×" + fmtNum(l.data[i].value, 2) : "—"}</b></span>`;
       }).join("");
-    } else {
+    } else if (hasPrice) {
       const c = candles[floorIdx(times, tm)];
       const chg = (c.close / c.open - 1) * 100;
       price = `<span>${t("chart.o")} <b>${priceFmt(c.open)}</b> ${t("chart.h")} <b>${priceFmt(c.high)}</b> ${t("chart.l")} <b>${priceFmt(c.low)}</b> ${t("chart.c")} <b class="${chg >= 0 ? "up" : "down"}">${priceFmt(c.close)}</b></span>`;
     }
+    const hold = hasPrice ? `<span>${t("chart.holdShort")} <b>${fmtMoney(bv)}</b></span>` : "";
     legend.innerHTML = `<span>${fmtTime(tm)}</span>${price}
-      <span>${t("chart.eq")} <b>${fmtMoney(ev)}</b></span><span>${t("chart.holdShort")} <b>${fmtMoney(bv)}</b></span><span>${t("chart.drawdown")} <b class="down">${dv == null ? "—" : fmtPct(dv, 1)}</b></span>`;
+      <span>${t("chart.eq")} <b>${fmtMoney(ev)}</b></span>${hold}<span>${t("chart.drawdown")} <b class="down">${dv == null ? "—" : fmtPct(dv, 1)}</b></span>`;
     legend.appendChild(markerTag);
   }
   legendAt(times.length - 1);
@@ -200,21 +237,20 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
     legendAt(floorIdx(times, p.time));
   });
 
-  // ---- 分层标签 / 分隔线 / 选择层尺寸 ----
+  // ---- 分格标签 / 选择层尺寸（按各分格的实际高度定位） ----
   const ts = chart.timeScale();
   let fitted = false;
   function layout() {
-    const H = host.clientHeight, axisH = ts.height() || 26, paneH = H - axisH;
     // autoSize 的首帧宽度为 0 时 fitContent 无效，等真正有尺寸后再铺满全区间
     if (!fitted && host.clientWidth > 0) { fitted = true; ts.fitContent(); }
-    const rightW = chart.priceScale("right").width() || 60;
-    const put = (sel, frac, dy = 0) => { const el = wrap.querySelector(sel); if (el) el.style.top = `${Math.round(paneH * frac + dy)}px`; };
-    put('[data-sep="eq"]', 0.615);
-    put('[data-pane="eq"]', 0.615, 3);
-    put('[data-sep="dd"]', 0.885);
-    put('[data-pane="dd"]', 0.885, 3);
-    wrap.querySelectorAll(".pane-sep").forEach((el) => (el.style.right = `${rightW}px`));
-    wrap.querySelectorAll(".pane-label").forEach((el) => (el.style.right = `${rightW + 8}px`));
+    const axisH = ts.height() || 26;
+    const rightW = eqS.priceScale().width() || 60;
+    const hs = chart.panes().map((p) => p.getHeight());
+    const paneTop = (i) => hs.slice(0, i).reduce((a, h) => a + h + 1, 0);   // 分隔线 1px
+    const put = (sel, y) => { const el = wrap.querySelector(sel); if (el) el.style.top = `${Math.round(y)}px`; };
+    // 没有 K 线时权益是最上面一格，标签放到十字光标读数那一行下面，免得叠在一起
+    put('[data-pane="eq"]', PANE.eq === 0 ? legend.offsetTop + legend.offsetHeight + 4 : paneTop(PANE.eq) + 4);
+    put('[data-pane="dd"]', paneTop(PANE.dd) + 4);
     layer.style.right = `${rightW}px`;
     layer.style.bottom = `${axisH}px`;
     positionBand();
@@ -246,7 +282,7 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
     lastW = w;
     lastRange = lr;
     positionBand();
-    if (!lr || !cS) return;
+    if (!lr || !markApi) return;
     const nowDense = lr.to - lr.from > MARKER_MAX_BARS;
     if (nowDense !== dense) { dense = nowDense; markers(); }
     markerTag.textContent = dense ? `· ${t("chart.zoomForMarkers")}` : "";
@@ -306,8 +342,8 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
 
   function setLog(on) {
     const mode = on ? LWC.PriceScaleMode.Logarithmic : LWC.PriceScaleMode.Normal;
-    chart.priceScale("right").applyOptions({ mode });
-    chart.priceScale("eq").applyOptions({ mode });
+    priceS?.priceScale().applyOptions({ mode });
+    eqS.priceScale().applyOptions({ mode });
     wrap.querySelector(".scale-tag").textContent = on ? `· ${t("chart.logScale")}` : "";
   }
   setLog(true);
@@ -340,7 +376,7 @@ export function createCompareChart(host, series) {
     localization: { locale: chartLocale(), timeFormatter: (s) => fmtTime(s), priceFormatter: (p) => "×" + fmtNum(p, p >= 100 ? 0 : 2) },
   });
   const lines = series.map((s) => {
-    const l = chart.addLineSeries({ lineWidth: 2, priceLineVisible: false, lastValueVisible: true });
+    const l = chart.addSeries(LWC.LineSeries, { lineWidth: 2, priceLineVisible: false, lastValueVisible: true });
     l.setData(s.data);
     return { l, colorVar: s.colorVar };
   });

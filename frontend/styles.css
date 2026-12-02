@@ -5,6 +5,8 @@
    ========================================================= */
 :root {
   color-scheme: light;
+  --logo-ink: #0b1530;
+  --logo-blue: #0057ff;
   --bg: #f5f6f8;
   --surface: #ffffff;
   --surface-2: #f3f4f7;
@@ -46,6 +48,8 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
+  --logo-ink: #e7eaf0;
+  --logo-blue: #4d84ff;
   --bg: #0b0e13;
   --surface: #12161d;
   --surface-2: #191e27;
@@ -123,11 +127,10 @@ pre, code { font-family: var(--mono); }
   background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text); text-decoration: none; letter-spacing: 0.3px; }
-.brand-mark {
-  width: 24px; height: 24px; border-radius: 7px; background: var(--accent); color: var(--on-accent);
-  display: grid; place-items: center;
-}
-.brand-mark .ico { width: 15px; height: 15px; stroke-width: 2.2; }
+.brand-mark { width: 26px; height: 26px; display: grid; place-items: center; flex: none; }
+.brand-mark .logo { width: 100%; height: 100%; display: block; }
+.logo-ink { fill: var(--logo-ink); }
+.logo-arrow { fill: var(--logo-blue); }
 .nav { display: flex; gap: 2px; }
 .nav a {
   padding: 6px 12px; border-radius: 6px; color: var(--text-2); text-decoration: none; font-size: 13.5px;
@@ -366,7 +369,8 @@ pre, code { font-family: var(--mono); }
 .pill.good { background: var(--accent-weak); color: var(--accent-text); }
 .pill.info { background: var(--surface-2); color: var(--text-2); }
 
-.rp-head, .rp-toolbar, .range-banner, .kpis, .rp-insights { flex-shrink: 0; }
+.rp-note { padding: 8px 16px 0; }
+.rp-head, .rp-toolbar, .range-banner, .kpis, .rp-insights, .rp-note { flex-shrink: 0; }
 .chart-wrap { position: relative; flex: 1 1 auto; min-height: 240px; margin: 10px 8px 0 16px; }
 .chart-host { position: absolute; inset: 0; }
 .chart-legend {
@@ -374,9 +378,11 @@ pre, code { font-family: var(--mono); }
   display: flex; gap: 10px; flex-wrap: wrap; font-variant-numeric: tabular-nums; max-width: calc(100% - 80px);
 }
 .chart-legend b { font-weight: 500; color: var(--text); }
-.pane-label { position: absolute; z-index: 3; font-size: 11px; color: var(--text-3); pointer-events: none; display: flex; align-items: center; gap: 8px; }
+.pane-label {
+  position: absolute; left: 6px; z-index: 3; font-size: 11px; color: var(--text-3); pointer-events: none; display: flex; align-items: center; gap: 8px;
+  padding: 1px 6px; border-radius: 4px; background: color-mix(in srgb, var(--surface) 82%, transparent);
+}
 .pane-label i { display: inline-block; width: 14px; height: 0; border-top: 2px solid; vertical-align: middle; }
-.pane-sep { position: absolute; left: 0; right: 60px; height: 0; border-top: 1px dashed var(--border); z-index: 2; pointer-events: none; }
 .sel-layer { position: absolute; inset: 0 60px 28px 0; z-index: 4; pointer-events: none; }
 .sel-layer.active { pointer-events: auto; cursor: crosshair; }
 .sel-band { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--accent) 7%, transparent); border-left: 1px solid var(--accent); border-right: 1px solid var(--accent); pointer-events: none; }
