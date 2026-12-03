@@ -4,6 +4,9 @@
 // sessionStorage，重建时恢复；正在跑的任务以服务端 /api/jobs 为准重新挂上进度卡。
 import { api } from "./api.js";
 import { renderReport } from "./report.js";
+import { chooseLibraryPath } from "./library.js";
+import { createInquiry, refKey } from "./inquiry.js";
+import { auditBadge } from "./audit.js";
 import { buildInsights, INSIGHT_ICON } from "./insights.js";
 import { icon } from "./icons.js";
 import { sparkline, popover, closePopover, toast } from "./ui.js";
@@ -17,7 +20,6 @@ const STORE_KEY = "qtbs.studio.v1";
 
 let seq = 0;
 const uid = (p = "i") => `${p}${Date.now().toString(36)}${(++seq).toString(36)}`;
-const newThreadId = () => "t" + (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "").slice(0, 15) : uid());
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const looksLikeCode = (s) => /def\s+generate_signals\s*\(/.test(s);
 const RUNNING = ["queued", "running"];
@@ -60,25 +62,81 @@ function loadStore() {
   try { return JSON.parse(sessionStorage.getItem(STORE_KEY) || "null") || {}; } catch { return {}; }
 }
 
+// 侧栏分组的折叠状态跨会话保留（只是界面偏好，读不到就全部展开）
+const COLLAPSE_KEY = "qtbs.library.collapsed";
+function loadCollapsed() {
+  try { return new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY) || "[]")); } catch { return new Set(); }
+}
+function saveCollapsed(set) {
+  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...set])); } catch { /* 只在本次生效 */ }
+}
+
+// 工作台三栏的宽度、策略库是否收起：界面偏好，跨会话保留
+const LAYOUT_KEY = "qtbs.layout";
+function loadLayout() {
+  try { return JSON.parse(localStorage.getItem(LAYOUT_KEY) || "null") || {}; } catch { return {}; }
+}
+function saveLayout(layout) {
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* 只在本次生效 */ }
+}
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+// 研究目录里的报告按「研究 · 阶段」命名（A04 正资金费… · 主期），同一研究的几期收在一起
+function studyGroups(reports) {
+  const map = new Map();
+  for (const entry of reports) {
+    const cut = entry.title.indexOf(" · ");
+    const head = cut > 0 ? entry.title.slice(0, cut) : entry.title;
+    if (!map.has(head)) map.set(head, []);
+    map.get(head).push({ ...entry, phase: cut > 0 ? entry.title.slice(cut + 3) : "" });
+  }
+  return [...map].map(([head, list]) => ({ head, list }));
+}
+
+const folderName = (path) => String(path).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+
 export function renderStudio(view, opts = {}) {
   view.innerHTML = `
     <div class="studio">
       <aside class="threads">
-        <div class="threads-head"><h2>${t("studio.threads")}</h2><button class="btn btn-sm" data-act="new">${icon("plus")}${t("studio.new")}</button></div>
-        <div class="threads-list"><div class="empty">${icon("loader", "spin")}</div></div>
+        <div class="threads-head">
+          <h2>${t("library.title")}</h2>
+          <div class="lib-head-actions">
+            <button class="btn btn-ghost btn-sm icon-btn library-collapse" data-act="library-collapse" title="${esc(t("library.collapse"))}" aria-label="${esc(t("library.collapse"))}">${icon("panelLeft")}</button>
+            <button class="btn btn-ghost btn-sm icon-btn" data-act="library-add" aria-haspopup="menu" title="${esc(t("library.addSource"))}" aria-label="${esc(t("library.addSource"))}">${icon("folderPlus")}</button>
+            <button class="btn btn-sm" data-act="new">${icon("plus")}${t("studio.new")}</button>
+            <button class="btn btn-ghost btn-sm icon-btn library-mobile-close" data-act="library-close" aria-label="${esc(t("common.close"))}">${icon("x")}</button>
+          </div>
+        </div>
+        <label class="lib-search">${icon("search")}<input type="search" class="library-search" aria-label="${esc(t("library.search"))}" placeholder="${esc(t("library.search"))}"></label>
+        <div class="threads-list lib-tree"><div class="empty">${icon("loader", "spin")}</div></div>
+        <div class="col-resizer" data-resize="side" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${esc(t("layout.resizeSide"))}" title="${esc(t("layout.resizeTip"))}"></div>
       </aside>
       <section class="chat">
+        <div class="chat-bar">
+          <button class="btn btn-ghost btn-sm icon-btn library-expand" data-act="library-expand" title="${esc(t("library.expand"))}" aria-label="${esc(t("library.expand"))}">${icon("panelLeft")}</button>
+          <button class="btn btn-sm library-mobile" data-act="library-toggle" aria-expanded="false" aria-label="${esc(t("library.title"))}">${icon("folder")}<span>${t("library.title")}</span></button>
+          <div class="seg mode-seg" role="tablist" aria-label="${esc(t("mode.label"))}">
+            <button role="tab" data-mode="backtest" aria-selected="true" class="on">${icon("candles")}<span>${t("mode.backtest")}</span></button>
+            <button role="tab" data-mode="inquiry" aria-selected="false">${icon("sparkles")}<span>${t("mode.inquiry")}</span></button>
+          </div>
+          <div class="chat-bar-tools" hidden></div>
+        </div>
+        <div class="mode-pane pane-backtest">
         <div class="chat-scroll"><div class="chat-inner"></div></div>
         <div class="composer-wrap">
           <div class="composer">
-            <div class="composer-chips"></div>
             <textarea rows="2" aria-label="${esc(t("studio.inputLabel"))}"></textarea>
             <div class="composer-foot">
-              <span class="hint">${t("studio.hint")}</span>
+              <div class="composer-chips"></div>
               <button class="btn btn-primary send-btn" data-act="send" title="${esc(t("studio.send"))}">${icon("send")}</button>
             </div>
           </div>
+          <div class="composer-hint">${t("studio.hint")}</div>
         </div>
+        </div>
+        <div class="mode-pane pane-inquiry" hidden></div>
+        <div class="col-resizer" data-resize="chat" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${esc(t("layout.resizeChat"))}" title="${esc(t("layout.resizeTip"))}"></div>
       </section>
     </div>`;
 
@@ -88,10 +146,87 @@ export function renderStudio(view, opts = {}) {
   const chatEl = view.querySelector(".chat-inner");
   const chipsEl = view.querySelector(".composer-chips");
   const ta = view.querySelector("textarea");
+  const composerWrap = view.querySelector(".composer-wrap");
+  const librarySearch = view.querySelector(".library-search");
+  const threadsEl = view.querySelector(".threads");
+  const chatSection = view.querySelector(".chat");
+
+  // ---------------- 三栏宽度：拖动侧栏 / 中栏右缘调宽，双击恢复默认；策略库可以收起 ----------------
+  const layout = loadLayout();
+  const SIDE = [180, 440], CHAT_MIN = 320, REPORT_MIN = 380;   // 与 styles.css 里 clamp 的 320 / 380 一致
+  function applyLayout() {
+    if (layout.side) studioEl.style.setProperty("--side-w", `${layout.side}px`); else studioEl.style.removeProperty("--side-w");
+    if (layout.chat) studioEl.style.setProperty("--chat-w", `${layout.chat}px`); else studioEl.style.removeProperty("--chat-w");
+    studioEl.classList.toggle("chat-sized", Boolean(layout.chat));
+    studioEl.classList.toggle("lib-collapsed", Boolean(layout.collapsed));
+  }
+  function setCollapsed(on) {
+    layout.collapsed = on;
+    applyLayout();
+    saveLayout(layout);
+    (on ? view.querySelector('[data-act="library-expand"]') : view.querySelector('[data-act="library-collapse"]'))?.focus();
+  }
+  function resizeTo(which, width) {
+    const total = studioEl.clientWidth;
+    if (which === "side") layout.side = Math.round(clamp(width, SIDE[0], Math.min(SIDE[1], total - CHAT_MIN)));
+    else {
+      const side = layout.collapsed ? 0 : threadsEl.offsetWidth;
+      layout.chat = Math.round(clamp(width, CHAT_MIN, Math.max(CHAT_MIN, total - side - REPORT_MIN)));
+    }
+    applyLayout();
+  }
+  for (const handle of view.querySelectorAll(".col-resizer")) {
+    const which = handle.dataset.resize;
+    const column = which === "side" ? threadsEl : chatSection;
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      handle.setPointerCapture(e.pointerId);
+      const rtl = document.documentElement.dir === "rtl";
+      const startX = e.clientX, startW = column.offsetWidth;
+      studioEl.classList.add("resizing");
+      handle.classList.add("active");
+      const move = (ev) => resizeTo(which, startW + (ev.clientX - startX) * (rtl ? -1 : 1));
+      const up = () => {
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", up);
+        handle.removeEventListener("pointercancel", up);
+        studioEl.classList.remove("resizing");
+        handle.classList.remove("active");
+        saveLayout(layout);
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", up);
+      handle.addEventListener("pointercancel", up);
+    });
+    handle.addEventListener("dblclick", () => { delete layout[which]; applyLayout(); saveLayout(layout); });
+    handle.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      const rtl = document.documentElement.dir === "rtl";
+      const step = (e.key === "ArrowRight") !== rtl ? 16 : -16;
+      resizeTo(which, column.offsetWidth + step);
+      saveLayout(layout);
+    });
+  }
+  applyLayout();
 
   const DEFAULT_CFG = { symbol: "BTCUSDT", tf: "4h", start: "2017-01-01", end: "", cash: 1000, lev: 1, pos: 100, fee: 0.05, slip: 0 };
   const saved = loadStore();
-  const st = { threadId: opts.thread || null, runId: null, reportOpen: false, focus: false, showAll: false, cfg: { ...DEFAULT_CFG } };
+  // st.source 是侧栏里「当前所在」的分组：history / parent:<目录> / 外部来源 id。新策略默认存到所在的目录分组。
+  const st = { threadId: opts.thread || null, runId: null, reportOpen: false, focus: false, showAll: false,
+    source: opts.source || saved.source || "history", external: null, cfg: { ...DEFAULT_CFG },
+    mode: opts.ask ? "inquiry" : saved.mode === "inquiry" ? "inquiry" : "backtest" };
+  let inquiry = null;                 // 中栏的问询页（createInquiry），启动时创建
+  let sources = [], defaultDestination = "";
+  let externalRequest = 0, closePicker = null;
+  const sourceIndex = new Map();      // 来源 id → { pending, error, reports, token }
+  let externalStats = null, statsToken = 0;   // "来源:报告" → 摘要（总收益），侧栏行尾显示
+  let revealActive = true;            // 下次渲染侧栏时把当前条目滚进视野
+  const collapsed = loadCollapsed();
+  const parentKey = (folder) => "parent:" + folder;
+  const selectedParent = () => st.source.startsWith("parent:") ? st.source.slice(7) : "";
+  const sourceById = (id) => sources.find((source) => source.id === id);
   let config = null, threads = [], report = null, reportEl = null, openToken = 0, destroyed = false;
   let baseCfg = { ...DEFAULT_CFG };   // 新会话的起始配置（启动后用服务端默认值覆盖）
   const drafts = new Map((saved.drafts || []).map((d) => [d.id, d]));     // 还没跑出结果的新会话
@@ -110,7 +245,8 @@ export function renderStudio(view, opts = {}) {
 
   function save() {
     try {
-      const out = { drafts: [...drafts.values()], items: {}, cfg: Object.fromEntries(cfgByThread), input: ta.value, threadId: st.threadId };
+      const out = { drafts: [...drafts.values()], items: {}, cfg: Object.fromEntries(cfgByThread), input: ta.value, threadId: st.threadId, source: st.source,
+        mode: st.mode, inquiry: inquiry?.state() || saved.inquiry || null };
       for (const [tid, list] of items) {
         const keep = list.filter((it) => it.type !== "thinking");
         if (keep.length) out.items[tid] = keep;
@@ -120,6 +256,11 @@ export function renderStudio(view, opts = {}) {
   }
 
   function syncHash() {
+    if (st.external) {
+      const q = new URLSearchParams({ source: st.external.source, report: st.external.id });
+      history.replaceState(null, "", "#/studio?" + q);
+      return;
+    }
     const q = st.reportOpen && st.runId ? `?run=${encodeURIComponent(st.runId)}` : "";
     history.replaceState(null, "", `#/studio/${st.threadId && !drafts.has(st.threadId) ? st.threadId : ""}${q}`);
   }
@@ -138,19 +279,285 @@ export function renderStudio(view, opts = {}) {
     return d;
   }
 
-  // ---------------- 侧栏 ----------------
-  function renderThreads() {
-    const list = [...drafts.values(), ...threads];
-    if (!list.length) { listEl.innerHTML = `<div class="empty">${t("studio.noThreads")}</div>`; return; }
-    listEl.innerHTML = list.map((th) => {
-      const runs = th.runs || [], last = runs[runs.length - 1];
-      const running = items.get(th.id)?.some((it) => it.type === "job" && RUNNING.includes(it.job?.status));
-      return `<button class="thread${th.id === st.threadId ? " active" : ""}" data-thread="${th.id}">
-        <span class="thread-title">${esc(th.title || t("studio.newStrategy"))}</span>
-        <span class="thread-meta"><span>${running ? `${icon("loader", "spin")} ${t("studio.running")}` : runs.length ? `${t("studio.versions", { n: runs.length })} · ${esc(relTime(last?.timestamp) || "")}` : t("studio.draft")}</span>
-        <span class="num ${last ? (last.total_return_pct >= 0 ? "up" : "down") : ""}">${last ? fmtReturn(last.total_return_pct).main : ""}</span></span></button>`;
-    }).join("");
+  // ---------------- 侧栏：策略库 ----------------
+  // 每个来源一个可折叠分组，像剪辑软件的素材箱：QTBS 历史回测、新策略的保存目录、
+  // 添加进来的研究文件夹或单个结果文件。研究目录里同一研究的几期收在研究名下面。
+  function setMobileLibrary(open) {
+    studioEl.classList.toggle("library-visible", open);
+    view.querySelector(".library-mobile").setAttribute("aria-expanded", String(open));
   }
+
+  function libraryGroups() {
+    const parents = [...new Set(threads.map((thread) => thread.parent).filter(Boolean))];
+    return [
+      { key: "history", kind: "history", title: t("library.history") },
+      ...parents.map((path) => ({ key: parentKey(path), kind: "parent", path,
+        title: path === defaultDestination ? t("library.defaultFolder") : folderName(path) })),
+      ...sources.map((source) => ({ key: source.id, kind: source.kind, path: source.path, title: source.title, source })),
+    ];
+  }
+
+  function threadRow(th) {
+    const runs = th.runs || [], last = runs[runs.length - 1];
+    const running = items.get(th.id)?.some((it) => it.type === "job" && RUNNING.includes(it.job?.status));
+    const active = th.id === st.threadId && !st.external;
+    return `<button class="thread${active ? " active" : ""}" data-thread="${th.id}"${active ? ' aria-current="true"' : ""}>
+      <span class="thread-title">${esc(th.title || t("studio.newStrategy"))}</span>
+      <span class="thread-meta"><span>${running ? `${icon("loader", "spin")} ${t("studio.running")}` : runs.length ? `${t("studio.versions", { n: runs.length })} · ${esc(relTime(last?.timestamp) || "")}` : t("studio.draft")}</span>
+      <span class="num ${last ? (last.total_return_pct >= 0 ? "up" : "down") : ""}">${last ? fmtReturn(last.total_return_pct).main : ""}</span></span></button>`;
+  }
+
+  // 外部报告行尾：有收益就显示收益，只有证据的标「研究证据」
+  function reportTail(sourceId, entry) {
+    if (entry.kind === "evidence") return `<span class="lib-ev" title="${esc(t("library.evidence"))}">${icon("file")}</span>`;
+    const ret = externalStats?.get(sourceId + ":" + entry.id)?.total_return_pct;
+    return isNum(ret) ? `<span class="num ${ret >= 0 ? "up" : "down"}">${fmtReturn(ret).main}</span>` : "";
+  }
+
+  // 一行一个报告：研究下的分期缩进显示（leaf），没有分期的研究直接一行
+  function reportRow(sourceId, entry, label, leaf = false) {
+    const active = st.external?.source === sourceId && st.external.id === entry.id;
+    return `<button class="thread lib-row${leaf ? " lib-leaf" : ""}${active ? " active" : ""}" data-library-source="${esc(sourceId)}" data-library-report="${esc(entry.id)}" title="${esc(entry.title)}"${active ? ' aria-current="true"' : ""}>
+      <span class="thread-title">${esc(label)}</span>${reportTail(sourceId, entry)}</button>`;
+  }
+
+  const libNote = (text, { warn = false, spin = false } = {}) =>
+    `<div class="lib-note${warn ? " warn" : ""}">${spin ? icon("loader", "spin") : warn ? icon("alert") : ""}<span>${esc(text)}</span></div>`;
+
+  // 返回 { body, count, hits }：hits 为 false 时搜索状态下整组隐藏
+  function sourceBody(source, search) {
+    if (source.missing) {
+      return { body: libNote(t("library.sourceMissing"), { warn: true }) +
+        `<button class="btn btn-sm lib-note-btn" data-act="library-relink" data-source-id="${esc(source.id)}">${icon("search")}${t("library.relink")}</button>`, count: null, hits: !search };
+    }
+    const idx = sourceIndex.get(source.id);
+    if (!idx || (idx.pending && !idx.reports.length)) return { body: libNote(t("common.loading"), { spin: true }), count: null, hits: !search };
+    if (idx.error) return { body: libNote(idx.error, { warn: true }), count: null, hits: !search };
+    const reports = search ? idx.reports.filter((entry) => (entry.title + " " + entry.path).toLowerCase().includes(search)) : idx.reports;
+    if (!reports.length) return { body: libNote(t("library.noReports")), count: 0, hits: !search };
+    const body = studyGroups(reports).map(({ head, list }) => list.length === 1 && !list[0].phase
+      ? reportRow(source.id, list[0], head)
+      : `<div class="lib-study" role="group" aria-label="${esc(head)}"><div class="lib-study-head" title="${esc(head)}">${esc(head)}</div><div class="lib-study-items">${
+        list.map((entry) => reportRow(source.id, entry, entry.phase || t(entry.kind === "evidence" ? "library.studyNotes" : "library.report"), true)).join("")}</div></div>`).join("");
+    return { body, count: idx.reports.length, hits: true };
+  }
+
+  function groupHtml(group, search) {
+    let body, count, hits = true;
+    if (group.source) ({ body, count, hits } = sourceBody(group.source, search));
+    else {
+      const parent = group.kind === "parent" ? group.path : "";
+      const all = [...drafts.values(), ...threads].filter((thread) => (thread.parent || "") === parent);
+      const list = search ? all.filter((thread) => (thread.title || "").toLowerCase().includes(search)) : all;
+      count = all.length;
+      hits = !search || list.length > 0;
+      body = list.length ? list.map(threadRow).join("") : libNote(t(group.kind === "history" ? "studio.noThreads" : "library.emptyGroup"));
+    }
+    if (!hits) return "";
+    const open = Boolean(search) || !collapsed.has(group.key);
+    // 折叠起来的分组里有当前打开的条目时，标题用强调色提示
+    const hasActive = group.source ? st.external?.source === group.source.id
+      : !st.external && (current()?.parent || "") === (group.kind === "parent" ? group.path : "") && Boolean(st.threadId);
+    const missing = group.source?.missing;
+    const pending = group.source && sourceIndex.get(group.source.id)?.pending;
+    const ico = { history: "history", parent: "folder", folder: "folder", file: "file" }[group.kind];
+    const tail = missing ? `<span class="lib-tag warn">${t("library.missing")}</span>`
+      : pending ? icon("loader", "spin lib-count") : count != null ? `<span class="lib-count">${count}</span>` : "";
+    return `<section class="lib-group${open ? " open" : ""}${hasActive ? " has-active" : ""}">
+      <div class="lib-group-head">
+        <button class="lib-toggle" data-group="${esc(group.key)}" aria-expanded="${open}" title="${esc(group.path || group.title)}">
+          ${icon("chevronRight", "lib-chevron")}${icon(ico, "lib-kind")}<span class="lib-group-title">${esc(group.title)}</span>${tail}
+        </button>${group.source ? `<button class="btn btn-ghost btn-sm icon-btn lib-more" data-group-menu="${esc(group.key)}" aria-haspopup="menu" aria-label="${esc(t("library.sourceMenu"))}" title="${esc(t("library.sourceMenu"))}">${icon("more")}</button>` : ""}
+      </div>${open ? `<div class="lib-items">${body}</div>` : ""}
+    </section>`;
+  }
+
+  function renderThreads() {
+    const search = librarySearch.value.trim().toLowerCase();
+    const groups = libraryGroups();
+    if (!groups.some((group) => group.key === st.source)) st.source = "history";
+    listEl.innerHTML = groups.map((group) => groupHtml(group, search)).join("") ||
+      `<div class="empty">${esc(t("library.noMatch"))}</div>`;
+    // 从地址栏或别处打开的条目，列表渲染出来后滚到看得见的位置（来源可能还在读取，读完再滚）
+    if (revealActive) {
+      const row = listEl.querySelector('[aria-current="true"]');
+      if (row) { revealActive = false; row.scrollIntoView({ block: "nearest" }); }
+    }
+  }
+
+  function toggleGroup(key) {
+    st.source = key;
+    save();
+    if (librarySearch.value.trim()) return;   // 搜索时分组固定展开
+    if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key);
+    saveCollapsed(collapsed);
+    renderThreads();
+    listEl.querySelector(`[data-group="${CSS.escape(key)}"]`)?.focus();
+  }
+
+  function revealGroup(key) {
+    if (collapsed.delete(key)) saveCollapsed(collapsed);
+  }
+
+  async function refreshSources() {
+    const result = await api.librarySources();
+    sources = result.sources;
+    defaultDestination = result.default_destination;
+  }
+
+  async function indexSource(id) {
+    const prev = sourceIndex.get(id);
+    const token = (prev?.token || 0) + 1;
+    sourceIndex.set(id, { pending: true, error: "", reports: prev?.reports || [], token });
+    renderThreads();
+    let next;
+    try {
+      const result = await api.librarySource(id);
+      sources = sources.map((item) => item.id === id ? result.source : item);
+      next = { pending: false, error: "", reports: result.reports, token };
+    } catch (err) {
+      next = { pending: false, error: err.message, reports: [], token };
+    }
+    if (destroyed || sourceIndex.get(id)?.token !== token) return;
+    sourceIndex.set(id, next);
+    renderThreads();
+  }
+
+  // 外部报告的收益只用来在侧栏行尾显示，读不到不影响打开报告
+  async function loadStats() {
+    const token = ++statsToken;
+    if (!sources.length) { externalStats = null; return; }
+    try {
+      const { runs } = await api.libraryRuns();
+      if (destroyed || token !== statsToken) return;
+      externalStats = new Map(runs.map((run) => [run.source_id + ":" + run.report_id, run]));
+      renderThreads();
+    } catch { /* 只是少了收益数字 */ }
+  }
+
+  function indexAll() {
+    for (const source of sources) if (!sourceIndex.has(source.id)) indexSource(source.id);
+    loadStats();
+  }
+
+  async function openExternal(sourceId, id, tab, { reveal = false, keepMode = false, span = null } = {}) {
+    const source = sourceById(sourceId);
+    if (!source || !id) return;
+    const token = ++externalRequest;
+    try {
+      const record = await api.libraryReport(source.id, id);
+      if (token !== externalRequest || destroyed) return;
+      st.threadId = null;
+      st.source = source.id;
+      st.external = { source: source.id, id, record };
+      if (reveal) revealActive = true;
+      setMobileLibrary(false);
+      renderThreads();
+      renderChat();
+      await openReport(id, { tab: tab || (record.notes && !record.equity_series?.length ? "files" : undefined), record, span });
+      if (!keepMode && token === externalRequest && !destroyed) { setMode("inquiry"); inquiry.offer(currentRef()); }
+    } catch (err) {
+      if (token === externalRequest && !destroyed) toast(err.message);
+    }
+  }
+
+  function leaveExternal() {
+    if (!st.external) return;
+    externalRequest++;
+    st.external = null;
+    closeReport();
+    renderChat();
+  }
+
+  function sourcePicker(kind, existing = null) {
+    closePicker?.();
+    closePicker = chooseLibraryPath({
+      kind, title: t(existing ? "library.relink" : kind === "file" ? "library.addFile" : "library.addFolder"),
+      submit: async ({ path }) => {
+        const source = await (existing ? api.libraryRelink(existing.id, path) : api.libraryAdd(kind, path));
+        if (destroyed) return;
+        await refreshSources();
+        st.source = source.id;
+        revealGroup(source.id);
+        sourceIndex.delete(source.id);
+        await indexSource(source.id);
+        loadStats();
+        if (source.kind === "file") await openExternal(source.id, "file", undefined, { reveal: true });
+        else listEl.querySelector(`[data-group="${CSS.escape(source.id)}"]`)?.closest(".lib-group")?.scrollIntoView({ block: "start" });
+        save();
+      },
+    });
+  }
+
+  async function removeSource(source) {
+    try { await api.libraryRemove(source.id); } catch (err) { toast(err.message); return; }
+    if (destroyed) return;
+    sourceIndex.delete(source.id);
+    if (st.external?.source === source.id) leaveExternal();
+    if (st.source === source.id) st.source = "history";
+    try { await refreshSources(); } catch (err) { toast(err.message); }
+    if (destroyed) return;
+    renderThreads();
+    loadStats();
+    save();
+    toast(t("library.removed", { name: source.title }));
+  }
+
+  // 侧栏里的两个小菜单：添加来源、单个来源的操作
+  function menu(anchor, html, onPick) {
+    popover(anchor, `<div class="menu" role="menu">${html}</div>`, (pop) => pop.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-menu]");
+      if (!b) return;
+      closePopover();
+      onPick(b.dataset.menu);
+    }), { cls: "popover-menu", align: "end" });
+  }
+  const menuItem = (key, ico, label, hint = "", cls = "") =>
+    `<button class="menu-item${cls ? " " + cls : ""}" role="menuitem" data-menu="${key}">${icon(ico)}<span>${esc(label)}${hint ? `<small>${esc(hint)}</small>` : ""}</span></button>`;
+
+  function addSourceMenu(anchor) {
+    menu(anchor, menuItem("folder", "folder", t("library.addFolder"), t("library.addFolderHint")) +
+      menuItem("file", "file", t("library.addFile"), t("library.addFileHint")), (kind) => sourcePicker(kind));
+  }
+
+  function sourceMenu(anchor, source) {
+    menu(anchor, `<div class="menu-path" dir="ltr" title="${esc(source.path)}">${esc(source.path)}</div>` +
+      menuItem("refresh", "refresh", t("library.refresh")) +
+      menuItem("relink", "search", t("library.relink"), t("library.relinkHint")) +
+      '<div class="menu-sep" role="separator"></div>' +
+      menuItem("remove", "x", t("library.remove"), t("library.removeHint"), "danger"), (act) => {
+      if (act === "refresh") { indexSource(source.id); loadStats(); }
+      if (act === "relink") sourcePicker(source.kind, source);
+      if (act === "remove") removeSource(source);
+    });
+  }
+
+  async function createStrategy(title, parent) {
+    const strategy = await api.libraryCreateStrategy(title, parent);
+    if (destroyed) return null;
+    threads = [strategy, ...threads.filter((thread) => thread.id !== strategy.id)];
+    details.set(strategy.id, { ...strategy, runs: [] });
+    st.cfg = { ...baseCfg };
+    st.source = parentKey(strategy.parent);
+    revealGroup(st.source);
+    revealActive = true;
+    await selectThread(strategy.id);
+    return strategy;
+  }
+
+  function newStrategyPicker() {
+    closePicker?.();
+    closePicker = chooseLibraryPath({ title: t("studio.new"), strategy: true,
+      initial: selectedParent(), defaultPath: defaultDestination, submit: async ({ title, path }) => {
+        await createStrategy(title, path);
+        ta.focus();
+      } });
+  }
+
+  librarySearch.addEventListener("input", renderThreads);
+  librarySearch.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && librarySearch.value) { e.preventDefault(); librarySearch.value = ""; renderThreads(); }
+  });
 
   // ---------------- 对话流 ----------------
   const aiLabel = (extra = "") => `<div class="ai-label"><span class="ai-dot">${icon("sparkles")}</span>${t("studio.assistant")}${extra ? ` · ${esc(extra)}` : ""}</div>`;
@@ -166,7 +573,7 @@ export function renderStudio(view, opts = {}) {
     return `<div class="ai">${aiLabel(`v${r.version} · ${String(r.timestamp || "").slice(0, 16)}`)}
       <div class="ai-card${selected ? " selected" : ""}" data-run="${r.id}">
         <div class="card-head">
-          <h3>${t("studio.done")} <span class="badge">v${r.version}</span>${isNum(r.review_score) ? `<span class="badge ok" title="${esc(t("review.scoreTip"))}">${t("review.match", { n: Math.floor(r.review_score) })}</span>` : ""}${pending}</h3>
+          <h3>${t("studio.done")} <span class="badge">v${r.version}</span>${isNum(r.review_score) ? `<span class="badge ok" title="${esc(t("review.scoreTip"))}">${t("review.match", { n: Math.floor(r.review_score) })}</span>` : ""}${r.audit_status ? auditBadge(r.audit_status) : ""}${pending}</h3>
           <span class="muted" style="font-size:12px">${esc(r.symbol || "")} · ${esc(r.timeframe || "")} · <bdi dir="ltr">${esc(range)}</bdi> · ${esc(r.leverage ?? "—")}x</span>
         </div>
         <div class="mini-kpis">
@@ -277,18 +684,43 @@ export function renderStudio(view, opts = {}) {
   }
 
   function renderChat({ keepScroll = false } = {}) {
+    composerWrap.hidden = Boolean(st.external);
+    if (st.external) {
+      const record = st.external.record;
+      const source = sourceById(st.external.source);
+      const evidence = !isNum(record.total_return_pct) && !record.equity_series?.length;
+      const kpi = (label, v, cls) => `<div class="mini-kpi"><div class="k">${label}</div><div class="v num ${cls}">${v}</div></div>`;
+      const kpis = evidence ? "" : `<div class="mini-kpis">${[
+        kpi(t("kpi.total"), fmtReturn(record.total_return_pct).main, record.total_return_pct >= 0 ? "up" : "down"),
+        isNum(record.bh_return_pct) ? kpi(t("kpi.hold"), fmtReturn(record.bh_return_pct).main, record.bh_return_pct >= 0 ? "up" : "down") : "",
+        isNum(record.annual_return_pct) ? kpi(t("kpi.annual"), fmtPct(record.annual_return_pct, 1), record.annual_return_pct >= 0 ? "up" : "down") : "",
+        isNum(record.max_drawdown_pct) ? kpi(t("kpi.mdd"), fmtPct(record.max_drawdown_pct, 1), "down") : "",
+      ].join("")}</div>`;
+      const open = st.reportOpen && st.runId === st.external.id;
+      chatEl.innerHTML = `<div class="ai-card lib-opened">
+        <div class="lib-crumb">${icon(source?.kind === "file" ? "file" : "folder")}<span>${esc(record.source_title || source?.title || "")}</span>
+          <span class="badge">${t(evidence ? "library.evidence" : "library.report")}</span></div>
+        <h1>${esc(record.title)}</h1>
+        ${record.summary_text ? `<p class="lib-summary">${esc(record.summary_text)}</p>` : ""}
+        ${kpis}
+        <div class="lib-path" dir="ltr" title="${esc(record.source_path || "")}">${esc(record.source_path || "")}</div>
+        <div class="card-actions"><button class="btn btn-sm${open ? "" : " btn-primary"}" data-act="library-open">${icon(evidence ? "file" : "candles")}${t(open ? "studio.reportOpen" : "studio.openReport")}</button></div>
+      </div>`;
+      return;
+    }
     const top = chatScroll.scrollTop;
     const th = current();
     const local = th ? itemsOf(th.id) : [];
     const runs = th ? runsOf(th.id) : [];
-    let html = "";
+    let html = th ? "<div class=\"chat-title\">" + esc(th.title || t("studio.newStrategy")) +
+      " <span class=\"badge\">" + (runs.length ? t("studio.versions", { n: runs.length }) : t("studio.draft")) + "</span></div>" : "";
+    if (th?.folder) html += "<p class=\"library-source-path\" dir=\"ltr\" title=\"" + esc(th.folder) + "\">" + esc(th.folder) + "</p>";
     if (!th || (!runs.length && !local.length)) {
       const keyWarn = config && !config.api_key_configured
         ? `<div class="insight warn" style="margin-top:6px">${icon("alert")}<span>${t("studio.keyWarn")}</span></div>` : "";
-      html = `<div class="welcome"><h1>${t("studio.welcome")}</h1><p>${t("studio.welcomeSub")}</p>${keyWarn}</div>
+      html += `<div class="welcome"><h1>${t("studio.welcome")}</h1><p>${t("studio.welcomeSub")}</p>${keyWarn}</div>
         <div class="templates">${TEMPLATE_KEYS.map((k) => `<button class="tpl" data-tpl="${esc(t(`tpl.${k}.d`))}"><b>${esc(t(`tpl.${k}.t`))}</b><span>${esc(t(`tpl.${k}.d`))}</span></button>`).join("")}</div>`;
     } else {
-      html += `<div class="chat-title">${esc(th.title || t("studio.newStrategy"))} <span class="badge">${runs.length ? t("studio.versions", { n: runs.length }) : t("studio.draft")}</span></div>`;
       const hidden = runs.length > 4 && !st.showAll ? runs.length - 3 : 0;
       if (hidden) {
         const first = runs[0];
@@ -405,10 +837,11 @@ export function renderStudio(view, opts = {}) {
   }
 
   // ---------------- 报告 ----------------
-  async function openReport(runId, { tab, range } = {}) {
-    if (st.reportOpen && st.runId === runId && report) {
+  async function openReport(runId, { tab, range, record, span } = {}) {
+    if (!record && st.reportOpen && st.runId === runId && report) {
       if (tab) report.openTab(tab);
       if (range) report.setRange(range);
+      if (span) report.focusRange(span);
       return;
     }
     st.runId = runId;
@@ -424,12 +857,23 @@ export function renderStudio(view, opts = {}) {
     markCards();
     syncHash();
     const r = await renderReport(el, runId, {
-      tab, range, focus: st.focus, onClose: closeReport, onFocusToggle: toggleFocus,
-      onRerunCode: (code, run) => rerunWithCode(code, run),
+      tab, range, record, focus: st.focus, onClose: closeReport, onFocusToggle: toggleFocus,
+      onRerunCode: record ? null : (code, run, opts) => rerunWithCode(code, run, opts),
       onRobustnessReady: () => refreshCurrent(),
+      onTradeSelect: () => inquiry?.syncCurrent(),
+      onAudited: () => refreshCurrent(),
+      onAsk: () => {
+        const ref = currentRef();
+        setMode("inquiry");
+        inquiry.askAbout(ref);
+        // 窄屏下报告是盖在中栏上的浮层：收起它，问询页才看得见（点依据会再打开）
+        if (matchMedia("(max-width: 1180px)").matches) closeReport();
+      },
     });
     if (token !== openToken || destroyed) { r.destroy(); return; }
     report = r;
+    if (span) r.focusRange(span);
+    inquiry?.syncCurrent();
   }
 
   function closeReport() {
@@ -443,6 +887,71 @@ export function renderStudio(view, opts = {}) {
     studioEl.classList.remove("has-report", "focus");
     markCards();
     syncHash();
+    inquiry?.syncCurrent();
+  }
+
+  // ---------------- 中栏：回测 / 问询 ----------------
+  function setMode(mode) {
+    st.mode = mode;
+    view.querySelectorAll("[data-mode]").forEach((b) => {
+      const on = b.dataset.mode === mode;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+    view.querySelector(".pane-backtest").hidden = mode !== "backtest";
+    view.querySelector(".pane-inquiry").hidden = mode !== "inquiry";
+    view.querySelector(".chat-bar-tools").hidden = mode !== "inquiry";
+    if (mode === "inquiry") inquiry?.show(); else inquiry?.hide();
+    save();
+  }
+
+  // 报告成交表里选中的那一笔（问询里说「这笔」时带上）
+  function activeTrade() {
+    const picked = report?.getActiveTrade?.();
+    if (!picked) return null;
+    const tr = picked.trade;
+    return { index: picked.index, side: tr.side, entry_time: tr.entry_time, exit_time: tr.exit_time,
+      pct: tr.net_pnl_pct ?? tr.pnl_pct, reason: tr.exit_reason };
+  }
+
+  // 右侧正在看的报告 → 问询材料引用（含图上选的区间）
+  const RESULT_KINDS = ["historical_model", "conditional_replay", "cash_only", "evidence"];
+  function currentRef() {
+    if (!st.reportOpen || !st.runId) return null;
+    const range = report?.getRange?.() || null;
+    if (st.external && st.external.id === st.runId) {
+      const rec = st.external.record;
+      const kind = rec.research?.result_kind;
+      const ref = { kind: "library", source_id: st.external.source, report_id: st.external.id };
+      return { ...ref, key: refKey(ref), title: rec.title, source_title: rec.source_title || "", range, trade: activeTrade(),
+        report_type: RESULT_KINDS.includes(kind) ? kind : !isNum(rec.total_return_pct) && !rec.equity_series?.length ? "evidence" : "report" };
+    }
+    const run = report?.run?.id === st.runId ? report.run : [...details.values()].flatMap((d) => d.runs || []).find((r) => r.id === st.runId);
+    const ref = { kind: "run", run_id: st.runId };
+    return { ...ref, key: refKey(ref), title: run ? `${run.title} · v${run.version}` : st.runId, report_type: "backtest", range, trade: activeTrade() };
+  }
+
+  function openFromInquiry(ref, { tab, range } = {}) {
+    if (ref.kind === "library") {
+      if (!sourceById(ref.source_id)) { toast(t("inq.sourceGone")); return; }
+      if (st.external?.source === ref.source_id && st.external?.id === ref.report_id && st.reportOpen) {
+        if (tab) report?.openTab(tab);
+        if (range) report?.focusRange(range);
+        return;
+      }
+      return openExternal(ref.source_id, ref.report_id, tab, { keepMode: true, span: range });
+    }
+    if (st.external) { externalRequest++; st.external = null; renderChat(); }
+    return openReport(ref.run_id, { tab, span: range });
+  }
+
+  async function backtestFromInquiry(threadId, text) {
+    if (threadId && (threads.some((x) => x.id === threadId) || drafts.has(threadId))) await selectThread(threadId);
+    setMode("backtest");
+    ta.value = t("inq.d.applyLead") + text;
+    autosize();
+    ta.focus();
+    save();
   }
 
   function toggleFocus() {
@@ -453,6 +962,7 @@ export function renderStudio(view, opts = {}) {
   }
 
   function markCards() {
+    if (st.external) { renderChat(); return; }
     chatEl.querySelectorAll(".ai-card[data-run]").forEach((c) => {
       const on = st.reportOpen && c.dataset.run === st.runId;
       c.classList.toggle("selected", on);
@@ -474,19 +984,26 @@ export function renderStudio(view, opts = {}) {
   }
 
   // ---------------- 发送 → 理解 ----------------
-  function ensureThread() {
-    if (st.threadId && current()) return current();
-    const id = newThreadId();
-    drafts.set(id, { id, title: "", runs: [], draft: true });
-    st.threadId = id;
-    cfgByThread.set(id, st.cfg);
-    return drafts.get(id);
-  }
-
   async function send(text) {
     text = (text || "").trim();
-    if (!text) { ta.focus(); return; }
-    const th = ensureThread();
+    if (!text || st.external) { ta.focus(); return; }
+    const cfg = { ...st.cfg };
+    let th = current();
+    if (!th) {
+      if (ta.disabled) return;
+      ta.disabled = true;
+      try {
+        const title = looksLikeCode(text) ? t("studio.newStrategy") : text.split("\n")[0].slice(0, 80);
+        th = await createStrategy(title, selectedParent());
+        if (!th) return;
+        setCfg(cfg);
+      } catch (err) {
+        toast(err.message);
+        return;
+      } finally {
+        ta.disabled = false;
+      }
+    }
     if (busy(th.id)) { toast(t("studio.busy")); return; }
     const list = itemsOf(th.id);
     const turn = uid("turn");
@@ -577,13 +1094,26 @@ export function renderStudio(view, opts = {}) {
     await startJob(th, payload, it.turn);
   }
 
-  async function rerunWithCode(code, run) {
-    const th = current() || ensureThread();
+  /** corrected：按新止损时序（契约 v2.3）重跑旧口径记录——同一窗口（截到留档时实际的最后一根），并记下派生自哪条。 */
+  async function rerunWithCode(code, run, { corrected = false } = {}) {
+    let th = current();
+    if (!th) {
+      try { th = await createStrategy(run.title || t("studio.newStrategy"), selectedParent()); }
+      catch (err) { toast(err.message); return; }
+    }
+    if (!th) return;
     if (busy(th.id)) { toast(t("studio.busy")); return; }
-    setCfg(cfgFromRun(run, st.cfg));
+    const cfg = cfgFromRun(run, st.cfg);
+    setCfg(cfg);
+    const marker = corrected ? "@@corrected" : "@@edited";
     const turn = uid("turn");
-    itemsOf(th.id).push({ type: "user", text: "@@edited", turn });
-    await startJob(th, { kind: "rerun", thread_id: th.id, thread_title: th.title, turn_text: "@@edited", description: run.prompt || "", code, rules: run.rules, cfg: cfgPayload(st.cfg), language: getLang() }, turn);
+    itemsOf(th.id).push({ type: "user", text: marker, turn });
+    const payload = { kind: "rerun", thread_id: th.id, thread_title: th.title, turn_text: marker, description: run.prompt || "", code, rules: run.rules, cfg: cfgPayload(st.cfg), language: getLang() };
+    if (corrected) {
+      payload.lineage = { parent: { key: `run:${run.id}`, ref: { kind: "run", run_id: run.id }, title: `${run.title} · v${run.version}` },
+        reason: "trigger_timing_v2.3", changes: {} };
+    }
+    await startJob(th, payload, turn);
   }
 
   async function startJob(th, payload, turn) {
@@ -672,8 +1202,16 @@ export function renderStudio(view, opts = {}) {
   });
 
   async function selectThread(id) {
-    if (id === st.threadId) return;
+    if (id === st.threadId && !st.external) return;
+    externalRequest++;
+    if (st.external) {
+      st.external = null;
+      closeReport();
+    }
     st.threadId = id;
+    st.source = current()?.parent ? parentKey(current().parent) : "history";
+    setMobileLibrary(false);
+    if (st.mode !== "backtest") setMode("backtest");
     st.showAll = false;
     renderThreads();
     chatEl.innerHTML = `<div class="empty">${icon("loader", "spin")}</div>`;
@@ -701,8 +1239,12 @@ export function renderStudio(view, opts = {}) {
   view.addEventListener("click", (e) => {
     if (destroyed) return;
     const b = e.target.closest("button");
-    if (!b || !view.contains(b) || b.closest(".report")) return;
+    if (!b || !view.contains(b) || b.closest(".report, .pane-inquiry, .chat-bar-tools")) return;
+    if (b.dataset.mode) { setMode(b.dataset.mode); if (b.dataset.mode === "inquiry") inquiry.focus(); return; }
     if (b.dataset.thread) return selectThread(b.dataset.thread);
+    if (b.dataset.group) return toggleGroup(b.dataset.group);
+    if (b.dataset.groupMenu) { const source = sourceById(b.dataset.groupMenu); if (source) sourceMenu(b, source); return; }
+    if (b.dataset.libraryReport) return openExternal(b.dataset.librarySource, b.dataset.libraryReport);
     if (b.dataset.tpl) { ta.value = b.dataset.tpl; autosize(); ta.focus(); save(); return; }
     if (b.dataset.cfg) { editCfg(b, b.dataset.cfg); return; }
     if (b.dataset.suggest) {
@@ -725,8 +1267,17 @@ export function renderStudio(view, opts = {}) {
     }
     const th = current();
     switch (b.dataset.act) {
-      case "new":
-        st.threadId = null; st.cfg = { ...baseCfg }; closeReport(); renderThreads(); renderChat(); renderChips(); ta.focus(); syncHash(); return;
+      case "new": return newStrategyPicker();
+      case "library-toggle": return setMobileLibrary(!studioEl.classList.contains("library-visible"));
+      case "library-collapse": return setCollapsed(true);
+      case "library-expand": return setCollapsed(false);
+      case "library-close": return setMobileLibrary(false);
+      case "library-add": return addSourceMenu(b);
+      case "library-relink": {
+        const source = sourceById(b.dataset.sourceId);
+        return source && sourcePicker(source.kind, source);
+      }
+      case "library-open": return openExternal(st.external?.source, st.external?.id);
       case "send": return send(ta.value);
       case "open": return openReport(b.dataset.run);
       case "code": return openReport(b.dataset.run, { tab: "code" });
@@ -763,7 +1314,7 @@ export function renderStudio(view, opts = {}) {
   // ---------------- 启动 ----------------
   (async () => {
     try {
-      [config] = await Promise.all([api.config(), refreshThreads()]);
+      [config] = await Promise.all([api.config(), refreshThreads(), refreshSources().catch((err) => toast(err.message))]);
     } catch (e) {
       chatEl.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
       listEl.innerHTML = "";
@@ -778,19 +1329,42 @@ export function renderStudio(view, opts = {}) {
     if (st.threadId && !threads.some((x) => x.id === st.threadId) && !drafts.has(st.threadId)) st.threadId = null;
     if (!st.threadId && !opts.fresh) st.threadId = saved.threadId && (drafts.has(saved.threadId) || threads.some((x) => x.id === saved.threadId)) ? saved.threadId : threads[0]?.id || null;
     if (st.threadId) {
+      if (opts.thread || !sourceById(st.source)) st.source = current()?.parent ? parentKey(current().parent) : "history";
       try { await loadDetail(st.threadId); } catch (e) { toast(e.message); }
       const last = lastRun(st.threadId);
       st.cfg = cfgByThread.get(st.threadId) || (last ? cfgFromRun(last, st.cfg) : st.cfg);
     }
     if (destroyed) return;
+    inquiry = createInquiry(view.querySelector(".pane-inquiry"), view.querySelector(".chat-bar-tools"), {
+      current: currentRef,
+      openRef: openFromInquiry,
+      openRun: (runId) => openFromInquiry({ kind: "run", run_id: runId }),
+      toBacktest: backtestFromInquiry,
+      onRunLanded: () => refreshCurrent(),
+      onChange: save,
+    }, opts.ask ? {} : saved.inquiry || {});
+    setMode(st.mode);
     renderThreads(); renderChat(); renderChips(); scrollBottom(); autosize();
     const target = opts.run || (opts.thread || drafts.has(st.threadId) ? null : runsOf(st.threadId).filter((r) => r.has_detail).slice(-1)[0]?.id);
-    if (target) openReport(target, { tab: opts.tab, range: opts.range }); else syncHash();
+    indexAll();
+    if (opts.ask) {
+      const ids = opts.ask.split(",").filter(Boolean).slice(0, 4);
+      await inquiry.startWith(ids.map((id) => ({ kind: "run", run_id: id })));
+      const first = ids[0] || "";
+      if (first.startsWith("ext:")) {
+        const [, source, report] = first.split(":");
+        if (sourceById(source)) await openExternal(source, report, undefined, { keepMode: true });
+      } else if (first) openReport(first);
+      syncHash();
+    } else if (opts.report && sourceById(opts.source)) {
+      revealGroup(opts.source);
+      await openExternal(opts.source, opts.report, opts.tab, { reveal: true, keepMode: st.mode === "inquiry" && Boolean(saved.inquiry?.id) });
+    } else if (target) openReport(target, { tab: opts.tab, range: opts.range }); else syncHash();
     resumeJobs();
   })();
 
   return {
     name: "studio",
-    destroy() { destroyed = true; save(); pollers.forEach(clearTimeout); closePopover(); report?.destroy(); report = null; },
+    destroy() { destroyed = true; closePicker?.(); save(); pollers.forEach(clearTimeout); closePopover(); report?.destroy(); report = null; inquiry?.destroy(); },
   };
 }

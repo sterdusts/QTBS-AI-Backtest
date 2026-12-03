@@ -1,0 +1,125 @@
+{
+  "data_dir": "cryptocurrency_data\\kline_data",
+  "files": [
+    {
+      "file": "ADAUSDT_1MIN_data.csv",
+      "rows": 4285761,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 5903,
+      "max_gap_minutes": 601,
+      "first_time": "2018-04-17 04:02:00+00:00",
+      "last_time": "2026-06-14 11:45:00+00:00"
+    },
+    {
+      "file": "BNBUSDT_1MIN_data.csv",
+      "rows": 4516740,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 8213,
+      "max_gap_minutes": 2012,
+      "first_time": "2017-11-06 03:54:00+00:00",
+      "last_time": "2026-06-14 11:46:00+00:00"
+    },
+    {
+      "file": "BTCUSDT_1MIN_data.csv",
+      "rows": 4632956,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 8632,
+      "max_gap_minutes": 2012,
+      "first_time": "2017-08-17 04:00:00+00:00",
+      "last_time": "2026-06-14 11:47:00+00:00"
+    },
+    {
+      "file": "DOGEUSDT_1MIN_data.csv",
+      "rows": 3648738,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 3090,
+      "max_gap_minutes": 481,
+      "first_time": "2019-07-05 12:00:00+00:00",
+      "last_time": "2026-06-14 11:47:00+00:00"
+    },
+    {
+      "file": "ETHUSDT_1MIN_data.csv",
+      "rows": 4632957,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 8632,
+      "max_gap_minutes": 2012,
+      "first_time": "2017-08-17 04:00:00+00:00",
+      "last_time": "2026-06-14 11:48:00+00:00"
+    },
+    {
+      "file": "ORDIUSDT_1MIN_data.csv",
+      "rows": 1367960,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 0,
+      "max_gap_minutes": 0,
+      "first_time": "2023-11-07 12:30:00+00:00",
+      "last_time": "2026-06-14 11:49:00+00:00"
+    },
+    {
+      "file": "SOLUSDT_1MIN_data.csv",
+      "rows": 3070426,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 1444,
+      "max_gap_minutes": 284,
+      "first_time": "2020-08-11 06:00:00+00:00",
+      "last_time": "2026-06-14 11:49:00+00:00"
+    },
+    {
+      "file": "TRXUSDT_1MIN_data.csv",
+      "rows": 4206119,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 5902,
+      "max_gap_minutes": 601,
+      "first_time": "2018-06-11 11:30:00+00:00",
+      "last_time": "2026-06-14 11:50:00+00:00"
+    },
+    {
+      "file": "XLMUSDT_1MIN_data.csv",
+      "rows": 4222080,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 5902,
+      "max_gap_minutes": 601,
+      "first_time": "2018-05-31 09:30:00+00:00",
+      "last_time": "2026-06-14 11:51:00+00:00"
+    },
+    {
+      "file": "XRPUSDT_1MIN_data.csv",
+      "rows": 4261039,
+      "bad_numeric_rows": 0,
+      "bad_nonpositive_rows": 0,
+      "bad_ohlc_geometry_rows": 0,
+      "duplicate_timestamps": 0,
+      "missing_minutes": 5902,
+      "max_gap_minutes": 601,
+      "first_time": "2018-05-04 08:11:00+00:00",
+      "last_time": "2026-06-14 11:51:00+00:00"
+    }
+  ]
+}

@@ -5,15 +5,21 @@
 - 旧记录没有「买入持有」基准：后台线程用本地 K 线补算后放进内存缓存
 """
 
+import gzip
 import hashlib
+import json
+import math
 import os
+from pathlib import Path
 import re
 import threading
 
+from module.analysis.result_audit import AUDIT_VERSION
 from module.modules import run_history
-from module.modules.data_panel import load_symbol_kline
+from module.modules.data_panel import DEFAULT_DATA_DIR, load_symbol_kline
+from module.modules.market_data_validation import price_fingerprint
 
-from server import robustness_view
+from server import market, robustness_view
 
 _ID_RE = re.compile(r"^[0-9A-Za-z_\-]{6,80}$")
 _SUMMARY_CACHE: dict = {}      # path -> ((mtime_ns, size), summary)
@@ -35,17 +41,18 @@ def run_id_of(path: str) -> str:
     return name[len("run_"):-len(".json")]
 
 
-def path_of(run_id: str) -> str:
-    if not _ID_RE.match(run_id or ""):
+def path_of(run_id: str, folders=()) -> str:
+    if not _ID_RE.fullmatch(run_id or ""):
         raise KeyError(run_id)
-    path = os.path.join(runs_dir(), f"run_{run_id}.json")
-    if not os.path.isfile(path):
-        raise KeyError(run_id)
-    return path
+    for folder in (runs_dir(), *folders):
+        path = os.path.join(folder, f"run_{run_id}.json")
+        if os.path.isfile(path):
+            return path
+    raise KeyError(run_id)
 
 
-def load(run_id: str) -> dict:
-    return run_history.load_run_record(path_of(run_id))
+def load(run_id: str, folders=()) -> dict:
+    return run_history.load_run_record(path_of(run_id, folders))
 
 
 def title_from_prompt(prompt: str) -> str:
@@ -110,6 +117,8 @@ def summarize(rec: dict, run_id: str) -> dict:
         "timeframe": p.get("timeframe"),
         "start": p.get("actual_start"),
         "end": p.get("actual_end"),
+        "price_fingerprints": p.get("price_fingerprints") or {},
+        "market_data": "futures" if m.get("price_market") == "perpetual" else "spot",
         "requested_start": p.get("requested_start"),
         "requested_end": p.get("requested_end"),
         "leverage": p.get("leverage"),
@@ -126,7 +135,7 @@ def summarize(rec: dict, run_id: str) -> dict:
         "liquidation_count": m.get("liquidation_count"),
         "max_consecutive_losses": m.get("max_consecutive_losses"),
         "bh_return_pct": rec.get("bh_return_pct"),
-        "has_detail": bool(rec.get("equity")),
+        "has_detail": bool(rec.get("equity") or rec.get("equity_series")),
         "has_robustness": bool(rb and rb.get("available")),
         "robustness_pending": bool(rec.get("robustness_pending")),   # 原始标记；读取时再结合 INFLIGHT
         "red_flags": len(rb.get("red_flags", [])) if rb and rb.get("available") else 0,
@@ -140,6 +149,9 @@ def summarize(rec: dict, run_id: str) -> dict:
         "turn_text": rec.get("turn_text") or "",
         "code_symbols": _code_symbols(rec.get("strategy_code") or ""),
         "spark": _spark(rec),
+        "parent_key": ((rec.get("lineage") or {}).get("parent") or {}).get("key"),
+        "lineage_message": (rec.get("lineage") or {}).get("message_id"),
+        "audit_status": (effective_audit(rec) or {}).get("status"),
     }
 
 
@@ -172,9 +184,14 @@ def _summary_for(path: str) -> dict | None:
     return s
 
 
-def list_summaries() -> list:
-    """全部记录摘要（时间升序），并按会话编号版本。"""
-    out = [s for s in (_summary_for(p) for p in run_history.list_run_records(runs_dir())) if s]
+def list_summaries(folders=()) -> list:
+    """按时间升序列出原历史目录和已登记的策略目录。"""
+    paths = {}
+    for folder in (runs_dir(), *folders):
+        for path in run_history.list_run_records(folder):
+            paths.setdefault(run_id_of(path), path)
+    out = [s for s in (_summary_for(p) for p in paths.values()) if s]
+    out.sort(key=lambda s: (s["timestamp"] or "", s["id"]))
     counter: dict = {}
     for s in out:
         counter[s["thread"]] = counter.get(s["thread"], 0) + 1
@@ -182,9 +199,9 @@ def list_summaries() -> list:
     return out
 
 
-def list_threads() -> list:
+def list_threads(folders=()) -> list:
     groups: dict = {}
-    for s in list_summaries():
+    for s in list_summaries(folders):
         groups.setdefault(s["thread"], []).append(s)
     threads = []
     for tid, runs in groups.items():
@@ -194,13 +211,13 @@ def list_threads() -> list:
     return threads
 
 
-def thread_detail(thread_id: str) -> dict:
-    runs = [s for s in list_summaries() if s["thread"] == thread_id]
+def thread_detail(thread_id: str, folders=()) -> dict:
+    runs = [s for s in list_summaries(folders) if s["thread"] == thread_id]
     if not runs:
         raise KeyError(thread_id)
     items = []
     for s in runs:
-        rec = load(s["id"])
+        rec = load(s["id"], folders)
         items.append({**s, "prompt": rec.get("prompt") or "", "rules": rec.get("rules") or []})
     return {"id": thread_id, "title": runs[-1]["title"], "runs": items}
 
@@ -215,12 +232,123 @@ def _notional(tr: dict):
     return None
 
 
-def detail(run_id: str) -> dict:
-    rec = load(run_id)
-    s = next((x for x in list_summaries() if x["id"] == run_id), None) or summarize(rec, run_id)
+def _finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def cost_totals(trades, trade_count=None):
+    """整段回测实际付出的手续费和滑点成本（USDT）。
+
+    滑点成本 = 成交数量 × |含滑点成交价 − 原始价|，开仓、平仓两边相加；止损等按原始价成交的一边为 0。
+    留存的成交明细比总笔数少（记录里最多存 500 笔）时不合计，只报告留存了多少笔。
+    """
+    rows = [tr for tr in trades or [] if isinstance(tr, dict)]
+    if not rows:
+        return None
+    total = int(trade_count) if _finite(trade_count) else len(rows)
+    if len(rows) < total:
+        return {"capped": True, "kept": len(rows), "trades": total}
+    fee = slip = 0.0
+    fee_known = slip_known = True
+    for tr in rows:
+        legs = [tr.get(k) for k in ("open_fee", "close_fee")]
+        if all(_finite(v) for v in legs):
+            fee += sum(legs)
+        else:
+            fee_known = False
+        prices = [tr.get(k) for k in ("entry_price", "entry_raw_price", "exit_price", "exit_raw_price")]
+        notional = _notional(tr)
+        qty = notional / abs(prices[0]) if notional is not None and _finite(prices[0]) and prices[0] else None
+        if _finite(qty) and all(_finite(v) for v in prices):
+            slip += abs(qty) * (abs(prices[0] - prices[1]) + abs(prices[2] - prices[3]))
+        else:
+            slip_known = False
+    return {"fee": fee if fee_known else None, "slippage": slip if slip_known else None, "trades": len(rows)}
+
+
+def fill_cost_totals(result: dict, files: dict) -> None:
+    """留存的成交明细被截断时，改从完整成交文件（_trades.json.gz）合计成本。"""
+    costs = result.get("cost_totals")
+    path = files.get("trades")
+    if (result.get("params") or {}).get("contract_version") == 2:
+        # Portfolio episodes can scale in and out. Only individual fills identify actual slippage.
+        if fill_path := files.get("fills"):
+            try:
+                with gzip.open(fill_path, "rt", encoding="utf-8") as stream:
+                    fills = json.load(stream)
+                count = (result.get("metrics") or {}).get("fill_count")
+                if isinstance(fills, list) and len(fills) == count and all(
+                    isinstance(f, dict) and all(_finite(f.get(k)) for k in ("fee", "qty", "price", "raw_price"))
+                    for f in fills
+                ):
+                    result["cost_totals"] = {"fee": sum(f["fee"] for f in fills),
+                        "slippage": sum(f["qty"] * abs(f["price"] - f["raw_price"]) for f in fills),
+                        "trades": count, "basis": "fills"}
+                    return
+            except (OSError, ValueError):
+                pass
+        result["cost_totals"] = costs if costs and costs.get("capped") else None
+        return
+    if not (costs and costs.get("capped") and path and path.name.endswith((".json", ".json.gz"))):
+        return
+    try:
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8-sig") as stream:
+            full = json.load(stream)
+    except (OSError, ValueError):
+        return
+    if isinstance(full, list):
+        result["cost_totals"] = cost_totals(full, costs["trades"]) or costs
+
+
+def detail(run_id: str, folders=()) -> dict:
+    source = Path(path_of(run_id, folders)).resolve()
+    rec = run_history.load_run_record(source)
+    summary = next((x for x in list_summaries(folders) if x["id"] == run_id), None)
+    result = format_detail(rec, run_id, summary)
+    result["source_path"] = str(source)
+    files = record_files(source, rec)
+    fill_cost_totals(result, files)
+    result["artifacts"] = [{"key": key, "name": path.name} for key, path in files.items()]
+    return result
+
+
+def effective_audit(record):
+    audit = record.get("audit")
+    if not isinstance(audit, dict):
+        return None
+    version = audit.get("version")
+    if audit.get("status") == "passed" and (not isinstance(version, int) or version < AUDIT_VERSION):
+        return {**audit, "status": "warning", "checks": [
+            {"key": "legacy_scope", "status": "warning"}, *(audit.get("checks") or [])]}
+    return audit
+
+
+def record_files(source: Path, record: dict) -> dict:
+    root = source.parent
+    files = {"record": source}
+    for key in ("equity", "trades", "fills"):
+        filename = (record.get("artifacts") or {}).get(key)
+        if isinstance(filename, str):
+            path = (root / filename).resolve()
+            if path.parent == root and path.name.startswith(source.stem + "_") and path.is_file():
+                files[key] = path
+    archive = Path(runs_dir()).resolve()
+    chart = record.get("chart_file")
+    if source.parent == archive and isinstance(chart, str) and chart:
+        path = Path(chart).resolve()
+        if path.is_relative_to(archive.parent) and path.suffix.lower() == ".html" and path.is_file():
+            files["chart"] = path
+    return files
+
+
+def format_detail(rec: dict, run_id: str, summary=None) -> dict:
+    s = summary if summary is not None else summarize(rec, run_id)
     p = rec.get("params") or {}
     trades = []
     for tr in rec.get("trades") or []:
+        if not isinstance(tr, dict):
+            continue
         t = dict(tr)
         t.setdefault("entry_notional", _notional(tr))
         trades.append(t)
@@ -235,11 +363,17 @@ def detail(run_id: str) -> dict:
         "metrics": rec.get("metrics") or {},
         "summary_text": rec.get("summary") or "",
         "trades": trades,
+        "cost_totals": cost_totals(trades, (rec.get("metrics") or {}).get("trade_count")),
         "equity": rec.get("equity") or [],
         "equity_series": rec.get("equity_series") or None,
+        "drawdown_series": rec.get("drawdown_series") or None,
+        "series_original_count": rec.get("series_original_count"),
         "robustness": rb,
         "review": rec.get("review"),
         "rules": rec.get("rules") or [],
+        "lineage": rec.get("lineage") if isinstance(rec.get("lineage"), dict) else None,
+        "audit": effective_audit(rec),
+        "data_sources": [item for item in (rec.get("data_sources") or []) if isinstance(item, dict)],
         "market_data": "futures" if (rec.get("metrics") or {}).get("price_market") == "perpetual" else "spot",
     }
 
@@ -252,14 +386,18 @@ def compute_missing_benchmarks(stop_event: threading.Event | None = None) -> Non
         if s.get("bh_return_pct") is not None or s["id"] in _BH_CACHE or not s.get("start"):
             continue
         symbols = s.get("route_symbols") or [s.get("symbol")]
+        fingerprints = s.get("price_fingerprints") or {}
+        if not all(fingerprints.get(symbol) for symbol in symbols):
+            continue
+        directory = market.FUTURES_DATA_DIR if s.get("market_data") == "futures" else DEFAULT_DATA_DIR
         rets = []
         try:
             for sym in symbols:
-                df = load_symbol_kline(sym, s["timeframe"], auto_fetch=False)
+                df = load_symbol_kline(sym, s["timeframe"], auto_fetch=False, data_dir=directory)
                 sub = df[(df.index >= s["start"]) & (df.index <= s["end"])]
-                if len(sub):
+                if len(sub) and price_fingerprint(sub) == fingerprints[sym]:
                     rets.append(float(sub["close"].iloc[-1]) / float(sub["open"].iloc[0]) - 1)
         except Exception:  # 本地没有该标的数据等：留空即可
             continue
-        if rets:
+        if rets and len(rets) == len(symbols):
             _BH_CACHE[s["id"]] = sum(rets) / len(rets) * 100

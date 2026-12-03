@@ -25,18 +25,29 @@ function equityFromDownsample(values, times, klineCount) {
 /**
  * @returns {Promise<{run, symbols:string[], bars:Map<string,number[][]>, equity:number[][], bh:number|null, klineError:string|null}>}
  */
-export async function loadRunModel(id, { withBars = true } = {}) {
-  const run = await api.run(id);
-  const symbols = run.route_symbols?.length ? run.route_symbols : [run.symbol];
+export async function loadRunModel(id, { withBars = true, record } = {}) {
+  const run = record || await api.run(id);
+  const symbols = (run.route_symbols?.length ? run.route_symbols : [run.symbol]).filter(Boolean);
   const bars = new Map();
-  let klineError = null, klineNoReply = false;
+  let klineError = null, klineNoReply = false, detachedPrices = false;
+  const unsampled = new Set();
+  const fingerprints = run.params?.price_fingerprints || {};
   const hasCurve = (run.equity_series?.length || run.equity?.length) > 0;
   // 只要权益时：新记录自带带时间的权益和基准，不必拉 K 线（九年 4h K 线要好几秒）
   const needBars = withBars || !run.equity_series?.length || run.bh_return_pct == null;
-  if (needBars && hasCurve && run.timeframe && run.start) {
+  const usesExternalPrices = run.external || run.params?.data_binding_version;
+  if (!usesExternalPrices && needBars && hasCurve && symbols.length && run.timeframe && run.start) {
     try {
       const res = await Promise.all(symbols.map((s) => api.kline(s, run.timeframe, run.start, run.end, run.market_data)));
-      res.forEach((k, i) => bars.set(symbols[i], k.bars));
+      res.forEach((k, i) => {
+        const symbol = symbols[i];
+        if (fingerprints[symbol] && fingerprints[symbol] !== k.price_fingerprint) {
+          detachedPrices = true;
+          return;
+        }
+        bars.set(symbol, k.bars);
+        if (k.sampled_every === 1) unsampled.add(symbol);
+      });
     } catch (e) {
       klineError = e.message;
       // 没有状态码 = 请求没拿到回应。记录本身刚从同一个服务读到，这时说「连不上本地服务」是误导
@@ -45,27 +56,22 @@ export async function loadRunModel(id, { withBars = true } = {}) {
   }
 
   let equity = run.equity_series?.length ? run.equity_series : [];
-  if (!equity.length && run.equity?.length && bars.size) {
-    // 旧记录：用（第一个标的的）K 线时间还原
+  if (!equity.length && run.equity?.length && symbols.length === 1 && unsampled.has(symbols[0])) {
     const times = bars.get(symbols[0]).map((b) => b[0]);
-    equity = equityFromDownsample(run.equity, times, run.params?.kline_count);
-  }
-
-  let bh = run.bh_return_pct;
-  if ((bh == null) && bars.size) {
-    const rets = [];
-    for (const s of symbols) {
-      const b = bars.get(s);
-      if (b?.length && b[0][1]) rets.push(b[b.length - 1][4] / b[0][1] - 1);
+    if (times.length === run.params?.kline_count && times[0] === parseTime(run.start)
+            && times.at(-1) === parseTime(run.end)) {
+      equity = equityFromDownsample(run.equity, times, run.params.kline_count);
     }
-    if (rets.length) bh = (rets.reduce((a, x) => a + x, 0) / rets.length) * 100;
   }
-  return { run, symbols, bars, equity, bh, klineError, klineNoReply };
+  return { run, symbols, bars, equity, bh: run.bh_return_pct, klineError, klineNoReply,
+    detachedPrices, approximatePrices: bars.size > 0 && !symbols.every(s => fingerprints[s] && unsampled.has(s)) };
 }
 
 /** 对比页用：只要权益（带时间），不要 K 线时也尽量不打 K 线接口 */
 export async function loadEquity(id) {
-  const m = await loadRunModel(id, { withBars: false });
+  const match = /^ext:([a-z0-9]+):([A-Za-z0-9_-]{1,80})$/.exec(id);
+  const record = match ? await api.libraryReport(match[1], match[2]) : undefined;
+  const m = await loadRunModel(id, { withBars: false, record });
   return { run: m.run, equity: m.equity, bh: m.bh };
 }
 

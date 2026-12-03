@@ -176,6 +176,18 @@ class CodeBacktestCore:
             if invalid.any():
                 raise ValueError(f"{name} 只能是正的有限价格或 NaN")
 
+        # 契约 v2.3（§10.9）：触发价与 target_position 同行对齐、同一时钟——第 i 行的触发价
+        # 属于第 i 行目标仓位，从第 i+1 根起按 high/low 盘中检查（目标仓位也在第 i+1 根开盘执行）。
+        # 旧口径「第 i 行 = 第 i 根期间持仓的触发价」让同一行的两列时钟不同：策略在仓位翻转那行
+        # 写下新仓位的止损价时，引擎会拿它检查当根仍持有的旧仓位，并按开盘价把旧仓位打掉
+        # （用当根收盘的信息在开盘成交 = 前视偏差）。同行对齐后第 i 行可以用到第 i 根收盘为止
+        # 的任何数据，触发价不可能再前视；剩下唯一的前视来源是用了之后 K 线的数据，
+        # 由 behavior_check 的截断探针拦截。
+        if stop_arr is not None:
+            stop_arr = np.concatenate(([np.nan], stop_arr[:-1]))
+        if take_arr is not None:
+            take_arr = np.concatenate(([np.nan], take_arr[:-1]))
+
         cash = self.initial_cash
 
         position = 0.0
@@ -329,7 +341,10 @@ class CodeBacktestCore:
             # 强平未触发时才检测（强平优先）。触发=全平、不加滑点、按 fill_price
             # 结算并扣正常 fee_rate 平仓费；权益落结算后 cash（照搬强平分支 worst/best）；
             # continue 让下根对账看到空仓自然重入（复用 §5.3）。两数组皆 None ⇒ 整段跳过。
-            if (stop_arr is not None or take_arr is not None) and position_side != 0:
+            # A carried trigger belongs to the preceding target, not to an
+            # unrelated position that might have survived a failed transition.
+            if ((stop_arr is not None or take_arr is not None) and position_side != 0
+                    and i > 0 and position_side == int(df["target_position"].iloc[i - 1])):
                 trig = self._check_stop_trigger(
                     position_side=position_side,
                     open_price=float(df["open"].iloc[i]),
@@ -365,6 +380,8 @@ class CodeBacktestCore:
                         extra={
                             "trigger_price": float(trig["trigger_price"]),
                             "trigger_field": trig["trigger_field"],
+                            "trigger_level": float(stop_arr[i] if trig["exit_reason"] == "stop_loss" else take_arr[i]),
+                            "trigger_signal_time": str(df.index[i - 1]),
                             "funding_pnl": float(position_funding_cf),
                         },
                     ))

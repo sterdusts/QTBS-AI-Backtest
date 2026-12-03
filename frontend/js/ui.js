@@ -32,15 +32,18 @@ export function closePopover() {
 }
 
 /** 在 anchor 下方打开浮层；content 为 HTML 字符串，onMount(el) 里绑定事件 */
-export function popover(anchor, content, onMount) {
+// align: "start" 与锚点起始边对齐；"end" 与结束边对齐（菜单按钮在侧栏右端时不压到对话区）
+export function popover(anchor, content, onMount, { cls = "", align = "start" } = {}) {
   closePopover();
   const el = document.createElement("div");
-  el.className = "popover";
+  el.className = cls ? `popover ${cls}` : "popover";
   el.innerHTML = content;
   document.body.appendChild(el);
   const r = anchor.getBoundingClientRect();
   const pw = el.offsetWidth, ph = el.offsetHeight;
-  let left = Math.min(r.left, window.innerWidth - pw - 12);
+  const rtl = document.documentElement.dir === "rtl";
+  const atEnd = (align === "end") !== rtl;
+  let left = Math.min(atEnd ? r.right - pw : r.left, window.innerWidth - pw - 12);
   let top = r.bottom + 6;
   if (top + ph > window.innerHeight - 12) top = Math.max(12, r.top - ph - 6);
   el.style.left = `${Math.max(12, left)}px`;

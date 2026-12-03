@@ -13,6 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description="QTBS 新界面")
     parser.add_argument("--port", type=int, default=7861)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--no-auto-update", action="store_true", help="启动后按需查询，不自动拉取行情")
     args = parser.parse_args()
 
     # 数据目录、留档目录都是相对项目根目录的路径（与旧界面一致）
@@ -37,7 +38,7 @@ def main():
     print(f"QTBS 新界面：{url}")
     if not args.no_browser:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    uvicorn.run(create_app(), host="127.0.0.1", port=args.port, log_level="warning")
+    uvicorn.run(create_app(start_background=not args.no_auto_update), host="127.0.0.1", port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,10 @@ AI-Powered Natural Language Quantitative Strategy Backtesting Platform
 
 ---
 
+## Agent and local research workflow
+
+Start the workbench with `python -m server` and read [Agent workflow](docs/agent-workflow.md) for the complete data-to-report sequence. The shared data catalog and strategy library work with local files, built-in backtests, and reports from external engines.
+
 ## Overview
 
 QTBS is an AI-assisted quantitative strategy backtesting platform designed for ordinary users.
@@ -643,6 +647,8 @@ https://platform.deepseek.com/
 ```bash
 pip install -r requirements.txt
 ```
+
+策略库、共享数据和 Agent 回测使用同一个本地服务。见 [Agent 接入流程](docs/agent-workflow.md)、[共享数据目录](docs/data-library.md) 和 [外部报告格式](docs/strategy-library.md)。需要按需拉取时，启动命令可加 `--no-auto-update`。
 
 运行项目（新界面，http://127.0.0.1:7861）：
 

@@ -1,8 +1,8 @@
 """
 盘中触发价（止损/止盈）金样例（契约 §10.9，v2.2）—— v1 引擎。
 
-v1 策略可选返回 stop_loss_price / take_profit_price 列（绝对价、逐根当根值、
-NaN=该根无触发单、支持移动止损）。引擎当根用 high/low 判触及、按触发价成交
+v1 策略可选返回 stop_loss_price / take_profit_price 列（绝对价、NaN=无触发单、支持移动止损）。
+契约 v2.3：第 i 行的触发价属于第 i 行 target_position 的仓位，从第 i+1 根起检查（与目标仓位同一时钟）。引擎当根用 high/low 判触及、按触发价成交
 （跳空越过按本根 open，不加滑点），强平优先、同根止损+止盈保守优先止损。
 
 手算基于 helpers.make_df（freq=4h、初始资金 1000、leverage=1、fee=0、slip=0 默认）：
@@ -196,9 +196,9 @@ def test_trigger_on_last_bar_not_end_of_data():
 
 
 def test_reentry_after_stop_trigger():
-    # bar2 止损平仓后，目标仍为多 → 下根重入，产生第二笔（末根 end_of_data 收尾）
+    # 第 1 行声明的止损在 bar2 生效；bar2 止损平仓后目标仍为多 → 下根重入（末根 end_of_data 收尾）
     res = _run(
-        _strat([1, 1, 1, 1, 1], stop=[NAN, NAN, 95, NAN, NAN]),
+        _strat([1, 1, 1, 1, 1], stop=[NAN, 95, NAN, NAN, NAN]),
         opens=[100, 100, 100, 100, 100],
         lows=[100, 100, 92, 100, 100],
     )
@@ -296,3 +296,38 @@ def test_v2_multileg_one_stops_other_continues():
     eps = {e["symbol"]: e for e in res["trades"]}
     assert eps["BTCUSDT"]["exit_reason"] == "stop_loss"
     assert eps["ETHUSDT"]["exit_reason"] == "signal"
+
+
+# =========================================================
+# 契约 v2.3：触发价与 target_position 同行对齐（第 i 行从第 i+1 根起生效）
+# =========================================================
+
+def test_trigger_row_applies_from_next_bar_only():
+    # 第 2 行写了 stop=95，bar2 自己 low=92 也不触发（那是第 1 行的止损管的）；
+    # bar3 low=93 才按第 2 行的 95 触发
+    res = _run(
+        _strat([1, 1, 1, 1, 0], stop=[NAN, NAN, 95, 95, NAN]),
+        opens=[100, 100, 100, 100, 100],
+        lows=[100, 100, 92, 93, 100],
+    )
+    tr = res["trades"][0]
+    assert tr["exit_reason"] == "stop_loss"
+    assert tr["exit_time"] == str(make_df([100] * 5).index[3])
+    assert tr["exit_price"] == pytest.approx(95.0)
+
+
+def test_reversal_row_stop_never_hits_the_old_position():
+    # V2 事故场景：多单持有中，第 3 行收盘翻空并写下空单止损 140（在价格上方）。
+    # 旧口径会拿 140 检查 bar3 仍持有的多单、按 bar3 开盘价打掉；同行对齐后多单在 bar4 开盘按信号平仓，
+    # 空单从 bar4 起才受 140 约束
+    res = _run(
+        _strat([1, 1, 1, -1, -1, 0], stop=[NAN, NAN, NAN, 140, 140, NAN]),
+        opens=[100, 100, 100, 98, 90, 90],
+        lows=[100, 100, 100, 95, 88, 90],
+        highs=[100, 100, 100, 99, 91, 90],
+        closes=[100, 100, 100, 96, 90, 90],
+    )
+    long_trade, short_trade = res["trades"][0], res["trades"][1]
+    assert long_trade["side"] == "long" and long_trade["exit_reason"] == "signal"
+    assert long_trade["exit_time"] == str(make_df([100] * 6).index[4])
+    assert short_trade["side"] == "short" and short_trade["exit_reason"] != "stop_loss"

@@ -70,10 +70,12 @@ export function pnlClass(v) {
 // 'YYYY-MM-DD HH:MM:SS'（UTC）→ Unix 秒
 export function parseTime(s) {
   if (s == null) return null;
-  if (typeof s === "number") return s;
-  const m = String(s).match(/(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/);
-  if (!m) return null;
-  return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)) / 1000;
+  if (typeof s === "number") return Number.isFinite(s) ? s : null;
+  const value = String(s).trim().replace(/ UTC$/, "Z").replace(" ", "T");
+  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(value)) return null;
+  const utc = value.length === 10 || /(?:Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : value + "Z";
+  const ms = Date.parse(utc);
+  return Number.isFinite(ms) ? ms / 1000 : null;
 }
 
 const pad = (n) => String(n).padStart(2, "0");

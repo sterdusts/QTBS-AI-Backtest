@@ -2,9 +2,10 @@
 import { api } from "./api.js";
 import { loadRunModel } from "./runmodel.js";
 import { createRunChart } from "./chart.js";
-import { buildInsights, INSIGHT_ICON } from "./insights.js";
+import { buildInsights, INSIGHT_ICON, SHOWN_IN_KPIS } from "./insights.js";
 import { icon } from "./icons.js";
-import { toast } from "./ui.js";
+import { toast, closePopover } from "./ui.js";
+import { auditBadge, auditBanner, auditNote, openAuditDetails } from "./audit.js";
 import { t } from "./i18n.js";
 import {
   esc, fmtPct, fmtReturn, fmtMult, fmtMoney, fmtSignedMoney, fmtNum, fmtTime, fmtDate, fmtHours,
@@ -28,7 +29,7 @@ export async function renderReport(el, runId, opts = {}) {
   el.innerHTML = `<div class="empty">${icon("loader", "spin")} ${t("rp.loading")}<div class="muted" style="margin-top:6px;font-size:12px">${t("rp.loadingSub")}</div></div>`;
   let model;
   try {
-    model = await loadRunModel(runId);
+    model = await loadRunModel(runId, { record: opts.record });
   } catch (e) {
     el.innerHTML = `<div class="empty">${esc(t("rp.loadFailed", { msg: e.message }))}</div>`;
     return { destroy() {}, setRange() {}, openTab() {} };
@@ -38,40 +39,71 @@ export async function renderReport(el, runId, opts = {}) {
   const multi = symbols.length > 1;
   const m = run.metrics || {}, p = run.params || {};
   const trades = run.trades || [];
-  const state = { tab: opts.tab || "trades", filter: "all", sort: { key: "idx", dir: 1 }, range: null, selectMode: false, log: true, active: null, editing: false };
+  const hasFiles = Boolean(run.artifacts?.length || run.notes || run.data_sources?.length);
+  // 只有研究记录、没有任何指标和权益的外部条目：不摆一排「—」和空图，直接看来源文件
+  const evidenceOnly = Boolean(run.external) && (run.kind === "evidence" || (hasFiles && !equity.length && !Object.values(m).some(isNum)));
+  const state = { tab: opts.tab || (evidenceOnly ? "files" : "trades"), filter: "all", sort: { key: "idx", dir: 1 }, range: null, selectMode: false, log: true, active: null, editing: false };
   let destroyed = false, pollTimer = null;
+  const actualRange = p.actual_start && p.actual_end ? String(p.actual_start).slice(0, 10) + " → " + String(p.actual_end).slice(0, 10) : "";
+  // 成本设置：报告头部写明这次回测用的手续费率和滑点；悬停可看整段实际付出的金额（服务端按完整成交明细合计）
+  const pctText = (v) => (isNum(v) ? `${+v}%` : "—");
+  const costTotals = run.cost_totals || null;
+  const money = (v) => (isNum(v) ? `${fmtNum(v)}${p.currency ? " " + p.currency : run.external ? "" : " USDT"}` : "—");
+  const costTip = !costTotals ? "" : costTotals.capped ? t("rp.costCapped", { kept: costTotals.kept, n: costTotals.trades })
+    : t(costTotals.basis === "fills" ? "rp.costFillTip" : "rp.costTip", { fee: money(costTotals.fee), slip: money(costTotals.slippage), n: costTotals.trades });
+  const hasCost = isNum(p.fee_rate_percent) || isNum(p.slippage_percent);
+  const costHtml = (always) => (always || hasCost)
+    ? `<span class="rp-cost"${costTip ? ` title="${esc(costTip)}"` : ""}>${esc(t("cfg.fee"))} ${pctText(p.fee_rate_percent)} · ${esc(t("cfg.slip"))} ${pctText(p.slippage_percent)}</span>` : "";
+  const posText = isNum(p.position_size_percent) ? ` · ${esc(t("cfg.pos"))} ${pctText(p.position_size_percent)}` : "";
+  // 由问询的实验草稿生成的版本：注明父报告，点开回到父报告
+  const parent = run.lineage?.parent;
+  const parentHref = parent?.ref?.kind === "run" ? "#/studio?run=" + encodeURIComponent(parent.ref.run_id)
+    : parent?.ref?.kind === "library" ? "#/studio?" + new URLSearchParams({ source: parent.ref.source_id, report: parent.ref.report_id }) : "";
+  const lineage = parent ? ` · <a class="rp-lineage" href="${esc(parentHref)}" title="${esc(t("inq.derivedTip"))}">${icon("sparkles")}${esc(t("inq.derived", { name: parent.title || parent.key }))}</a>` : "";
+  const sourceMeta = [p.symbol, p.timeframe, actualRange,
+    isNum(p.initial_cash) ? fmtMoney(p.initial_cash) + (p.currency ? " " + p.currency : "") : ""].filter(Boolean).join(" · ");
 
+  // 版本徽标悬停：回测时间（头部的元信息行只留这次回测的设置）
+  const ranAt = run.timestamp ? t("rp.ranAt", { ts: String(run.timestamp).slice(0, 16) }) : "";
+  // 布局从上到下：标题与设置 → 指标 → 提示行 → 图表工具条 + 图表 → 停靠面板。工具条紧挨着它控制的图表
   el.innerHTML = `
     <div class="rp-head">
-      <div style="min-width:0">
-        <div class="rp-title"><span class="t">${esc(run.title)}</span><span class="badge">v${run.version ?? "?"}</span>
+      <div class="rp-head-main">
+        <div class="rp-title"><span class="t">${esc(run.title)}</span>${run.version != null ? `<span class="badge"${ranAt ? ` title="${esc(ranAt)}"` : ""}>v${run.version}</span>` : ""}${run.external ? "" : '<span class="rp-audit-slot"></span>'}
           ${isNum(run.review?.match_score) ? `<span class="badge ok" title="${esc(t("review.scoreTip"))}">${t("review.match", { n: Math.floor(run.review.match_score) })}</span>` : ""}</div>
-        <div class="rp-meta">${esc(p.symbol || "—")} · ${esc(p.timeframe || "—")} · <bdi dir="ltr">${esc(String(p.actual_start || "").slice(0, 10))} → ${esc(String(p.actual_end || "").slice(0, 10))}</bdi> · ${esc(p.leverage ?? "—")}x · ${t("rp.initial", { cash: fmtMoney(p.initial_cash) })} · ${t("rp.ranAt", { ts: esc(String(run.timestamp || "").slice(0, 16)) })}</div>
+        <div class="rp-meta">${run.external ? esc(sourceMeta || t(evidenceOnly ? "library.evidence" : "library.report")) + (hasCost ? " · " + costHtml(false) : "") : `${esc(p.symbol || "—")} · ${esc(p.timeframe || "—")} · <bdi dir="ltr">${esc(String(p.actual_start || "").slice(0, 10))} → ${esc(String(p.actual_end || "").slice(0, 10))}</bdi> · ${esc(p.leverage ?? "—")}x · ${t("rp.initial", { cash: fmtMoney(p.initial_cash) })}${posText} · ${costHtml(true)}`}${lineage}</div>
       </div>
       <div class="rp-actions">
+        ${opts.onAsk ? `<button class="btn btn-sm rp-ask" data-act="ask" title="${esc(t("inq.askThisTip"))}">${icon("sparkles")}<span>${t("inq.askThis")}</span></button>` : ""}
         <button class="btn btn-ghost btn-sm icon-btn" data-act="focus" title="${esc(t(opts.focus ? "rp.unfocus" : "rp.focus"))}">${icon(opts.focus ? "minimize" : "maximize")}</button>
         <button class="btn btn-ghost btn-sm icon-btn" data-act="close" title="${esc(t("rp.close"))}">${icon("x")}</button>
       </div>
     </div>
-    <div class="rp-toolbar">
-      ${PRESETS.map((pr) => `<button class="chip${pr.key === "all" ? " on" : ""}" data-preset="${pr.key}">${t(`rp.preset.${pr.key}`)}</button>`).join("")}
-      <span class="sep"></span>
-      <button class="btn btn-ghost btn-sm" data-act="select" title="${esc(t("rp.selectTip"))}">${icon("scan")}${t("rp.select")}</button>
-      <button class="btn btn-ghost btn-sm on" data-act="log" title="${esc(t("rp.logTip"))}">${t("rp.log")}</button>
-      <button class="btn btn-ghost btn-sm icon-btn" data-act="fit" title="${esc(t("rp.fit"))}">${icon("reset")}</button>
-    </div>
+    <div class="rp-audit-wrap">${run.import_issues?.length ? `<div class="rp-audit warn" role="alert">
+      ${icon("alert")}<div class="rp-audit-t"><span>${esc(run.import_issues.join(" · "))}</span></div></div>` : ""}</div>
     <div class="range-banner" hidden></div>
     <div class="kpis"></div>
-    <div class="rp-insights"></div>
+    <div class="rp-notes" hidden></div>
+    <div class="rp-toolbar">
+      <div class="seg seg-sm rp-presets" role="group">${PRESETS.map((pr) => `<button class="${pr.key === "all" ? "on" : ""}" data-preset="${pr.key}">${t(`rp.preset.${pr.key}`)}</button>`).join("")}</div>
+      <div class="rp-tools">
+        <button class="btn btn-ghost btn-sm" data-act="select" title="${esc(t("rp.selectTip"))}">${icon("scan")}<span>${t("rp.select")}</span></button>
+        <button class="btn btn-ghost btn-sm on" data-act="log" title="${esc(t("rp.logTip"))}">${t("rp.log")}</button>
+        <button class="btn btn-ghost btn-sm icon-btn" data-act="fit" title="${esc(t("rp.fit"))}">${icon("reset")}</button>
+        <span class="sep" data-pane-sep hidden></span>
+        <span class="pane-toggles" role="group" title="${esc(t("rp.panesTip"))}"></span>
+      </div>
+    </div>
     <div class="insight warn rp-note" hidden></div>
     <div class="chart-wrap" dir="ltr"></div>
     <div class="dock-resizer" title="${esc(t("rp.resize"))}"></div>
     <div class="dock">
       <div class="dock-tabs">
-        <button class="dock-tab" data-tab="trades">${t("rp.tab.trades")} <span class="badge num">${m.trade_count ?? trades.length}</span></button>
+        ${evidenceOnly ? "" : `<button class="dock-tab" data-tab="trades">${t(run.contract_version === 2 ? "rp.tab.episodes" : "rp.tab.trades")} <span class="badge num">${m.trade_count ?? (run.external && !trades.length ? "—" : trades.length)}</span></button>
         <button class="dock-tab" data-tab="robust">${icon("shield")}${t("rp.tab.robust")}<span data-robust-flag></span></button>
         <button class="dock-tab" data-tab="code">${icon("code")}${t("rp.tab.code")}</button>
-        <button class="dock-tab" data-tab="params">${t("rp.tab.params")}</button>
+        <button class="dock-tab" data-tab="params">${t("rp.tab.params")}</button>`}
+        ${hasFiles ? `<button class="dock-tab" data-tab="files">${icon("file")}${t("library.files")}</button>` : ""}
         <div class="dock-tools"></div>
       </div>
       <div class="dock-body"></div>
@@ -80,10 +112,42 @@ export async function renderReport(el, runId, opts = {}) {
   const $ = (s) => el.querySelector(s);
   const kpisEl = $(".kpis"), bannerEl = $(".range-banner"), dockBody = $(".dock-body"), dockTools = $(".dock-tools");
 
-  function renderInsights() {
-    const ins = buildInsights(m, { bh: model.bh, leverage: p.leverage, robustness: run.robustness?.available ? run.robustness : null });
-    $(".rp-insights").innerHTML = ins.map((i) => `<span class="pill ${i.level}" title="${esc(i.text)}">${icon(INSIGHT_ICON[i.level])}${esc(i.short)}</span>`).join("");
-    $("[data-robust-flag]").innerHTML = run.robustness_pending ? ` ${icon("loader", "spin")}` : "";
+  // ---------- 提示行：核验提醒 + 指标格里没写到的判读（样本外、稳健性红旗、交易太少、连亏……），一行小字 ----------
+  function renderNotes() {
+    const ins = buildInsights(m, { bh: model.bh, leverage: p.leverage, robustness: run.robustness?.available ? run.robustness : null })
+      .filter((i) => !SHOWN_IN_KPIS.has(i.key));
+    const notes = $(".rp-notes");
+    notes.innerHTML = (run.external ? "" : auditNote(run.audit)) +
+      ins.map((i) => `<span class="rp-note-item ${i.level}" title="${esc(i.text)}">${icon(INSIGHT_ICON[i.level])}<span class="t">${esc(i.short)}</span></span>`).join("");
+    notes.hidden = !notes.children.length;
+    const flag = $("[data-robust-flag]");
+    if (flag) flag.innerHTML = run.robustness_pending ? ` ${icon("loader", "spin")}` : "";
+  }
+  const renderInsights = renderNotes;
+
+  // ---------- 二次审核：徽标；未通过时醒目提示条、指标格变灰，有提醒时进提示行 ----------
+  function renderAudit() {
+    if (run.external) return;
+    const slot = $(".rp-audit-slot");
+    if (slot) slot.innerHTML = auditBadge(run.audit?.status, { act: run.audit ? "audit" : "audit-run" });
+    $(".rp-audit-wrap").innerHTML = auditBanner(run.audit, { canRerun: Boolean(opts.onRerunCode && run.code && !p.data_binding_version) });
+    kpisEl.classList.toggle("distrust", run.audit?.status === "failed");
+    renderNotes();
+  }
+
+  async function runAudit() {
+    closePopover();
+    const slot = $(".rp-audit-slot");
+    if (slot) slot.innerHTML = `<span class="badge audit-badge">${icon("loader", "spin")}<span>${esc(t("audit.running"))}</span></span>`;
+    try {
+      const res = await api.auditRun(run.id);
+      if (destroyed) return;
+      run = { ...run, audit: res.audit };
+      renderAudit();
+      opts.onAudited?.(res.audit);
+    } catch (err) {
+      if (!destroyed) { toast(err.message); renderAudit(); }
+    }
   }
 
   // ---------- 主图 ----------
@@ -92,28 +156,60 @@ export async function renderReport(el, runId, opts = {}) {
   // 有带时间的权益曲线就画图；K 线只是锦上添花（本地缺数据、外部只交付了权益和成交时也要能看）
   const canChart = equity.length > 0;
   if (canChart) {
-    const initialCash = p.initial_cash || m.initial_cash || 1000;
+    const initialCash = p.initial_cash || m.initial_cash || equity[0][1];
+    const drawdown = run.drawdown_series;
+    const drawdownLabel = t(drawdown?.length ? "rp.envelopeDd" : "rp.closeDd");
     const onSelect = (from, to) => { setRange({ from, to }, "custom", false); toggleSelect(false); };
     chart = multi
-      ? createRunChart(wrap, { lines: symbols.filter((s) => bars.get(s)?.length).map((s) => ({ symbol: s, bars: bars.get(s) })), equity, trades, initialCash, onSelect })
-      : createRunChart(wrap, { bars: bars.get(symbols[0]) || [], equity, trades, initialCash, onSelect });
+      ? createRunChart(wrap, { lines: symbols.filter((s) => bars.get(s)?.length).map((s) => ({ symbol: s, bars: bars.get(s) })), equity, drawdown, drawdownLabel, trades, initialCash, onSelect })
+      : createRunChart(wrap, { bars: bars.get(symbols[0]) || [], equity, drawdown, drawdownLabel, trades, initialCash, onSelect });
     const missing = symbols.filter((s) => !bars.get(s)?.length);
-    if (missing.length) {
+    if (model.detachedPrices || model.approximatePrices || (missing.length && ((!run.external && !p.data_binding_version) || model.klineError))) {
       const note = $(".rp-note");
       note.hidden = false;
-      note.innerHTML = `${icon("alert")}<span>${esc(model.klineError && !model.klineNoReply
-        ? t("rp.noKline", { msg: model.klineError })
-        : t("rp.noKlineData", { symbols: missing.join(", ") }))}</span>`;
+      const why = model.detachedPrices ? t("rp.detachedPrices") : model.approximatePrices ? t("rp.approximatePrices")
+        : model.klineError && !model.klineNoReply ? t("rp.noKline", { msg: model.klineError })
+        : t("rp.noKlineData", { symbols: missing.join(", ") });
+      note.innerHTML = `${icon("alert")}<span>${esc(why)}</span>`;
     }
   } else {
     wrap.style.flex = "0 0 auto";
     wrap.style.minHeight = "0";
-    const why = model.klineError ? esc(t("rp.klineFailed", { msg: model.klineError })) : esc(t("rp.legacy", { v: run.record_version || "run_v1" }));
-    wrap.innerHTML = `<div class="empty" style="padding:24px">${why}</div>`;
+    const why = model.klineError ? esc(t("rp.klineFailed", { msg: model.klineError }))
+      : esc(run.external ? t("library.noEquity") : t("rp.legacy", { v: run.record_version || "run_v1" }));
+    if (evidenceOnly) {
+      wrap.style.display = "none";
+      kpisEl.style.display = "none";
+    } else wrap.innerHTML = `<div class="empty" style="padding:24px">${why}</div>`;
     $(".dock-resizer").hidden = true;
     $(".rp-toolbar").hidden = true;
     $(".dock").style.flex = "1";
     $(".dock").style.height = "auto";
+  }
+
+  // ---------- 图格开关：K 线 / 权益 / 回撤可以单独看，也可以任意组合（记在本机，下次打开报告沿用） ----------
+  const PANES_KEY = "qtbs.panes";
+  let paneVis = {};
+  try { paneVis = JSON.parse(localStorage.getItem(PANES_KEY) || "{}") || {}; } catch { paneVis = {}; }
+  function renderPaneToggles() {
+    const box = $(".pane-toggles");
+    const keys = chart?.panes?.() || [];
+    if (!box || keys.length < 2) return;
+    $("[data-pane-sep]").hidden = false;
+    box.innerHTML = keys.map((k) => `<button class="${paneVis[k] !== false ? "on" : ""}" data-pane="${k}" aria-pressed="${paneVis[k] !== false}"><i></i>${t(`rp.pane.${k}`)}</button>`).join("");
+  }
+  function togglePane(k) {
+    const keys = chart?.panes?.() || [];
+    const next = { ...paneVis, [k]: paneVis[k] === false };
+    if (!keys.some((x) => next[x] !== false)) { toast(t("rp.paneLast")); return; }
+    paneVis = next;
+    try { localStorage.setItem(PANES_KEY, JSON.stringify(paneVis)); } catch { /* 隐私模式：本次有效即可 */ }
+    chart.setPanes(paneVis);
+    renderPaneToggles();
+  }
+  if (chart?.setPanes) {
+    if (Object.values(paneVis).includes(false)) chart.setPanes(paneVis);
+    renderPaneToggles();
   }
 
   // ---------- 区间统计 ----------
@@ -130,38 +226,109 @@ export async function renderReport(el, runId, opts = {}) {
       const i1 = floorAt(ts, to);
       if (i0 >= 0 && i1 >= i0 && b[i0][1]) rets.push(b[i1][4] / b[i0][1] - 1);
     }
-    return rets.length ? (rets.reduce((a, x) => a + x, 0) / rets.length) * 100 : null;
+    return rets.length === symbols.length && rets.length ? (rets.reduce((a, x) => a + x, 0) / rets.length) * 100 : null;
   }
-  function rangeStats(from, to) {
+  // 普通区间按平仓时间归入；最大回撤区间取这段时间里持有过的交易（开仓在谷底前、平仓在峰值后）
+  function tradeInRange(tr, r) {
+    if (r.kind === "mdd") {
+      const a = parseTime(tr.entry_time), b = parseTime(tr.exit_time) ?? Infinity;
+      return a != null && a <= r.to && b >= r.from;
+    }
+    const x = parseTime(tr.exit_time);
+    return x != null && x >= r.from && x <= r.to;
+  }
+  const tradePnl = (tr) => tr.net_pnl ?? tr.pnl ?? 0;
+
+  const completeTrades = isNum(m.trade_count) && m.trade_count === trades.length;
+
+  function rangeStats(r) {
+    const { from, to } = r;
     const e0 = valAt(from), e1 = valAt(to);
-    let peak = -Infinity, mdd = 0;
-    for (const [ts, v] of equity) { if (ts < from || ts > to) continue; peak = Math.max(peak, v); mdd = Math.min(mdd, (v / peak - 1) * 100); }
-    const inR = trades.filter((tr) => { const x = parseTime(tr.exit_time); return x != null && x >= from && x <= to; });
-    const wins = inR.filter((tr) => (tr.net_pnl ?? tr.pnl ?? 0) > 0).length;
+    let peak = -Infinity, mdd = null;
+    for (const [ts, v] of equity) {
+      if (ts < from || ts > to || !isNum(v)) continue;
+      peak = Math.max(peak, v);
+      if (peak > 0) mdd = Math.min(mdd ?? 0, (v / peak - 1) * 100);
+    }
+    const idx = trades.map((tr, i) => i).filter((i) => tradeInRange(trades[i], r));
+    const netValid = (tr) => isNum(tr.net_pnl ?? tr.pnl);
+    const hasTotals = completeTrades && idx.every((i) => netValid(trades[i]));
+    const wins = hasTotals ? idx.filter((i) => tradePnl(trades[i]) > 0).length : null;
     return {
       ret: isNum(e0) && isNum(e1) && e0 > 0 ? (e1 / e0 - 1) * 100 : null,
-      bh: holdReturn(from, to), mdd, n: inR.length, win: inR.length ? (wins / inR.length) * 100 : null,
-      pnl: inR.reduce((s, tr) => s + (tr.net_pnl ?? tr.pnl ?? 0), 0),
+      bh: model.detachedPrices || model.approximatePrices ? null : holdReturn(from, to),
+      mdd, n: completeTrades ? idx.length : null, win: wins != null && idx.length ? wins / idx.length * 100 : null,
+      pnl: hasTotals ? idx.reduce((sum, i) => sum + tradePnl(trades[i]), 0) : null, idx,
     };
   }
 
-  const kpi = (k, v, s = "", cls = "") => `<div class="kpi"><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="s">${s || "&nbsp;"}</div></div>`;
+  // ---------- 最大回撤区间 ----------
+  // 新回测的指标里有精确起止（按完整权益曲线、盘中口径算）；旧记录只能从抽样曲线估，可能差几根、错过谷底
+  const ddWin = (() => {
+    const pt = parseTime(m.max_drawdown_peak_time), tt = parseTime(m.max_drawdown_trough_time);
+    if (pt != null && tt != null && tt >= pt) {
+      return { from: pt, to: tt, recovered: parseTime(m.max_drawdown_recovery_time), peakEq: m.max_drawdown_peak_equity,
+        troughEq: m.max_drawdown_trough_equity, pct: m.max_drawdown_pct, approx: false };
+    }
+    if (equity.length < 2 || !isNum(m.max_drawdown_pct) || m.max_drawdown_pct >= 0) return null;
+    let peak = -Infinity, pi = 0, depth = 0, a = -1, b = -1;
+    equity.forEach(([, v], i) => {
+      if (v > peak) { peak = v; pi = i; }
+      const d = peak > 0 ? v / peak - 1 : 0;
+      if (d < depth) { depth = d; a = pi; b = i; }
+    });
+    if (b <= a) return null;
+    const back = equity.findIndex(([, v], i) => i > b && v >= equity[a][1]);
+    return { from: equity[a][0], to: equity[b][0], recovered: back > 0 ? equity[back][0] : null,
+      peakEq: equity[a][1], troughEq: equity[b][1], pct: m.max_drawdown_pct, approx: true };
+  })();
+  const canMarkDd = Boolean(ddWin && chart);
+
+  function toggleDrawdown() {
+    if (!canMarkDd) return;
+    if (state.range?.kind === "mdd") { setRange(null, "all"); return; }
+    setRange({ ...ddWin, kind: "mdd" }, "mdd");
+  }
+
+  // 副标题在窄格里会被省略号截断（如回撤起止日期），悬停时给出全文
+  const plain = (html) => String(html).replace(/<[^>]*>/g, "").replace(/&nbsp;/g, " ").trim();
+  const kpi = (k, v, s = "", cls = "", attrs = "") => `<div class="kpi${attrs ? " kpi-act" : ""}"${attrs ? " " + attrs : ""}><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="s"${s ? ` title="${esc(plain(s))}"` : ""}>${s || "&nbsp;"}</div></div>`;
   const holdLabel = t(multi ? "kpi.ewHold" : "kpi.hold");
+  const ddSpan = (w) => `<bdi dir="ltr">${fmtDate(w.from)} → ${fmtDate(w.to)}</bdi>`;
+
+  function renderDrawdownKpis() {
+    const w = state.range;
+    const r = rangeStats(w);
+    const change = !w.approx && isNum(w.peakEq) && isNum(w.troughEq) ? w.troughEq - w.peakEq : null;
+    // 估算的区间（旧记录）起止权益取自抽样曲线，和指标里的回撤幅度对不上，不显示金额
+    const money = !w.approx && isNum(w.peakEq) && isNum(w.troughEq) ? `<bdi dir="ltr">${fmtMoney(w.peakEq)} → ${fmtMoney(w.troughEq)}</bdi>` : "";
+    kpisEl.innerHTML = [
+      kpi(t("kpi.ddDepth"), fmtPct(w.pct, 1), money, "down"),
+      kpi(t("kpi.ddFall"), fmtHours((w.to - w.from) / 3600), w.recovered != null ? t("kpi.ddBack", { d: fmtHours((w.recovered - w.to) / 3600) }) : t("kpi.ddNotBack")),
+      kpi(t("kpi.rangeHold"), fmtPct(r.bh, 1), t("kpi.holdSub"), pnlClass(r.bh)),
+      kpi(t("kpi.ddTrades"), r.n == null ? "—" : String(r.n), r.n == null ? t("rp.rangeIncompleteTrades") : ""),
+      kpi(t("rp.ddEquityChange"), isNum(change) ? fmtSignedMoney(change) : "—", t("rp.ddEnvelopeNote"), pnlClass(change)),
+    ].join("");
+    bannerEl.hidden = false;
+    bannerEl.innerHTML = `${icon("trendDown")}<span>${t("rp.ddBanner", { span: ddSpan(w), pct: fmtPct(w.pct, 1) })}</span>${w.approx ? `<span class="muted" style="font-size:11.5px">${t("rp.ddApprox")}</span>` : ""}
+      <button class="btn btn-sm" data-act="clear-range">${t("rp.clear")}</button>`;
+  }
 
   function renderKpis() {
+    if (state.range?.kind === "mdd") { renderDrawdownKpis(); return; }
     if (state.range) {
-      const r = rangeStats(state.range.from, state.range.to);
+      const r = rangeStats(state.range);
       const ex = isNum(r.ret) && isNum(r.bh) ? r.ret - r.bh : null;
       kpisEl.innerHTML = [
         kpi(t("kpi.rangeRet"), fmtPct(r.ret, 1), t("kpi.strategy"), pnlClass(r.ret)),
         kpi(t("kpi.rangeHold"), fmtPct(r.bh, 1), t("kpi.holdSub"), pnlClass(r.bh)),
         kpi(t("kpi.vsHold"), ex == null ? "—" : (ex >= 0 ? "+" : "−") + fmtNum(Math.abs(ex), 1) + " pp", ex == null ? "" : t(ex >= 0 ? "kpi.beat" : "kpi.lag"), pnlClass(ex)),
-        kpi(t("kpi.rangeMdd"), fmtPct(r.mdd, 1), "", "down"),
-        kpi(t("kpi.closed"), String(r.n), r.win == null ? "" : t("kpi.winrateN", { v: fmtPct(r.win, 1, false) })),
-        kpi(t("kpi.closedPnl"), fmtSignedMoney(r.pnl), t("kpi.closedPnlSub"), pnlClass(r.pnl)),
+        kpi(t("rp.rangeCloseDd"), fmtPct(r.mdd, 1), t("rp.rangePreview"), "down"),
+        kpi(t("kpi.closed"), r.n == null ? "—" : String(r.n), r.win == null ? "" : t("kpi.winrateN", { v: fmtPct(r.win, 1, false) })),
+        kpi(t("kpi.closedPnl"), !isNum(r.pnl) ? "—" : fmtSignedMoney(r.pnl), t("kpi.closedPnlSub"), pnlClass(r.pnl)),
       ].join("");
       bannerEl.hidden = false;
-      const approx = run.equity_series?.length ? "" : `<span class="muted" style="font-size:11.5px">${t("rp.approx")}</span>`;
+      const approx = `<span class="muted" style="font-size:11.5px">${t("rp.rangePreview")}</span>`;
       bannerEl.innerHTML = `${icon("scan")}<span>${t("rp.rangeBanner", { from: fmtDate(state.range.from), to: fmtDate(state.range.to) })}</span>${approx}
         <button class="btn btn-sm" data-act="clear-range">${t("rp.clear")}</button>`;
       return;
@@ -169,22 +336,28 @@ export async function renderReport(el, runId, opts = {}) {
     bannerEl.hidden = true;
     const tr = fmtReturn(m.total_return_pct), bh = fmtReturn(model.bh);
     const sm = 1 + (m.total_return_pct ?? 0) / 100, bm = 1 + (model.bh ?? 0) / 100;
-    const vs = isNum(model.bh) && bm > 0 ? (sm >= bm ? t("kpi.timesHold", { k: fmtMult(sm / bm).slice(1) }) : t("kpi.lagHold")) : "";
+    const vs = isNum(m.total_return_pct) && isNum(model.bh) && bm > 0 ? (sm >= bm ? t("kpi.timesHold", { k: fmtMult(sm / bm).slice(1) }) : t("kpi.lagHold")) : "";
     kpisEl.innerHTML = [
       kpi(t("kpi.total"), tr.main, tr.sub || `<bdi dir="ltr">${fmtMoney(p.initial_cash)} → ${fmtMoney(m.final_equity)}</bdi>`, pnlClass(m.total_return_pct)),
-      kpi(holdLabel, bh.main, vs, pnlClass(model.bh)),
+      kpi(run.benchmark_symbol ? esc(run.benchmark_symbol) + " · " + holdLabel : holdLabel, bh.main, vs, pnlClass(model.bh)),
       kpi(t("kpi.annual"), fmtPct(m.annual_return_pct, 1), "", pnlClass(m.annual_return_pct)),
-      kpi(t("kpi.mdd"), fmtPct(m.max_drawdown_pct, 1), "", "down"),
+      kpi(t(p.drawdown_basis === "close" ? "library.closeDrawdown" : p.drawdown_basis === "intrabar_envelope" ? "rp.envelopeDd" : "kpi.mdd") + (canMarkDd ? icon("scan") : ""), fmtPct(m.max_drawdown_pct, 1),
+        isNum(run.research_metrics?.max_drawdown_bound) ? t("library.drawdownBound", { pct: fmtPct(run.research_metrics.max_drawdown_bound * 100, 1, false) })
+          : canMarkDd ? ddSpan(ddWin) : "", "down",
+        canMarkDd ? `data-act="mdd" role="button" tabindex="0" title="${esc(t("kpi.mddTip"))}"` : ""),
       kpi(t("kpi.sharpe"), fmtNum(m.sharpe_ratio, 2), isNum(m.profit_factor) ? `PF ${fmtNum(m.profit_factor, 2)}` : ""),
       kpi(t("kpi.winrate"), fmtPct(m.net_win_rate ?? m.win_rate, 1, false), isNum(m.payoff_ratio) ? t("kpi.payoffN", { v: fmtNum(m.payoff_ratio, 2) }) : ""),
-      kpi(t("kpi.trades"), String(m.trade_count ?? "—"), isNum(m.avg_holding_hours) ? t("kpi.avgHoldN", { v: fmtHours(m.avg_holding_hours) }) : ""),
+      kpi(t(run.contract_version === 2 ? "rp.tab.episodes" : "kpi.trades"), String(m.trade_count ?? "—"), isNum(m.avg_holding_hours) ? t("kpi.avgHoldN", { v: fmtHours(m.avg_holding_hours) }) : ""),
     ].join("");
   }
 
   function setRange(range, key, zoom = true) {
     state.range = range;
     el.querySelectorAll("[data-preset]").forEach((b) => b.classList.toggle("on", b.dataset.preset === key));
-    if (chart) { if (range) chart.setSelection(range.from, range.to, { zoom }); else { chart.clearSelection(); chart.fit(); } }
+    if (chart) {
+      if (range) chart.setSelection(range.from, range.to, { zoom, kind: range.kind }); else { chart.clearSelection(); chart.fit(); }
+      chart.markDrawdown?.(range?.kind === "mdd" ? { ...range, trades: rangeStats(range).idx } : null);
+    }
     renderKpis();
     if (state.tab === "trades") renderDock();
   }
@@ -210,7 +383,7 @@ export async function renderReport(el, runId, opts = {}) {
   // ---------- 底部停靠面板 ----------
   function visibleTrades() {
     let rows = trades.map((tr, i) => ({ tr, i }));
-    if (state.range) rows = rows.filter(({ tr }) => { const x = parseTime(tr.exit_time); return x != null && x >= state.range.from && x <= state.range.to; });
+    if (state.range) rows = rows.filter(({ tr }) => tradeInRange(tr, state.range));
     if (state.filter === "win") rows = rows.filter(({ tr }) => (tr.net_pnl ?? tr.pnl ?? 0) > 0);
     if (state.filter === "loss") rows = rows.filter(({ tr }) => (tr.net_pnl ?? tr.pnl ?? 0) <= 0);
     const { key, dir } = state.sort;
@@ -233,7 +406,7 @@ export async function renderReport(el, runId, opts = {}) {
     dockTools.innerHTML = `
       <span class="num">${t("rp.tradesN", { n: rows.length, total: trades.length })}${capped}</span>
       <div class="seg">${["all", "win", "loss"].map((k) => `<button data-filter="${k}" class="${state.filter === k ? "on" : ""}">${t(`rp.filter.${k}`)}</button>`).join("")}</div>`;
-    if (!trades.length) { dockBody.innerHTML = `<div class="empty">${t("rp.noTrades")}</div>`; return; }
+    if (!trades.length) { dockBody.innerHTML = `<div class="empty">${t(run.external && m.trade_count !== 0 ? "library.noTradeDetails" : "rp.noTrades")}</div>`; return; }
     dockBody.innerHTML = `<table class="tbl"><thead><tr>
         ${th("#", "idx")}${multi ? `<th>${t("tr.symbol")}</th>` : ""}<th>${t("tr.side")}</th>${th(t("tr.entry"), "entry")}<th class="r">${t("tr.entryPx")}</th>${th(t("tr.exit"), "exit")}<th class="r">${t("tr.exitPx")}</th>
         ${th(t("tr.notional"), "notional", "r")}${th(t("tr.pnl"), "pnl", "r")}${th(t("tr.pct"), "pct", "r")}<th>${t("tr.reason")}</th>${th(t("tr.hold"), "hold", "r")}
@@ -385,7 +558,7 @@ export async function renderReport(el, runId, opts = {}) {
         <textarea class="code-edit" spellcheck="false" dir="ltr">${esc(run.code || "")}</textarea></div>`;
       return;
     }
-    dockTools.innerHTML = `<button class="btn btn-sm" data-act="copy">${icon("copy")}${t("code.copy")}</button>${opts.onRerunCode ? `<button class="btn btn-sm" data-act="edit">${icon("edit")}${t("code.edit")}</button>` : ""}`;
+    dockTools.innerHTML = `<button class="btn btn-sm" data-act="copy">${icon("copy")}${t("code.copy")}</button>${opts.onRerunCode && !p.data_binding_version ? `<button class="btn btn-sm" data-act="edit">${icon("edit")}${t("code.edit")}</button>` : ""}`;
     const rules = run.rules?.length ? `<div><h4 style="margin:0 0 6px;font-size:13px">${t("code.rules")}</h4><dl class="rules">${run.rules.map((r) => `<dt>${esc(r.label)}</dt><dd>${esc(r.value)}</dd>`).join("")}</dl></div>` : "";
     dockBody.innerHTML = `<div class="dock-pad" style="display:flex;flex-direction:column;gap:14px">${reviewBlock()}${rules}</div>
       ${run.code ? `<pre class="code-block" dir="ltr">${esc(run.code)}</pre>` : `<div class="empty">${t("code.none")}</div>`}`;
@@ -393,19 +566,50 @@ export async function renderReport(el, runId, opts = {}) {
 
   function renderParams() {
     dockTools.innerHTML = "";
-    const rows = Object.entries(p).map(([k, v]) => `<dt>${esc(paramLabel(k))}</dt><dd>${esc(Array.isArray(v) ? v.join(", ") : v)}</dd>`).join("");
+    const paramValue = (v) => Array.isArray(v) ? v.join(", ") :
+      v && typeof v === "object" ? Object.entries(v).map(([key, value]) => `${key} ${value}`).join(" · ") : v;
+    const rows = Object.entries(p).map(([k, v]) => `<dt>${esc(paramLabel(k))}</dt><dd>${esc(paramValue(v))}</dd>`).join("");
+    // 参数页把整段回测实际付出的手续费和滑点成本也列出来（成交明细被截断时不合计）
+    const paid = costTotals && !costTotals.capped
+      ? `<dt>${esc(t("rp.feePaid"))}</dt><dd>${esc(money(costTotals.fee))}</dd><dt>${esc(t("rp.slipPaid"))}</dt><dd>${esc(money(costTotals.slippage))}</dd>`
+      : costTotals?.capped ? `<dt>${esc(t("rp.feePaid"))}</dt><dd class="muted">${esc(t("rp.costCapped", { kept: costTotals.kept, n: costTotals.trades }))}</dd>` : "";
     const prompt = run.prompt ? `<h4 style="margin:18px 0 6px;font-size:13px">${t("params.prompt")}</h4><pre class="prompt-pre">${esc(run.prompt)}</pre>` : "";
-    dockBody.innerHTML = `<div class="dock-pad"><dl class="kv">${rows}</dl>${prompt}</div>`;
+    dockBody.innerHTML = `<div class="dock-pad"><dl class="kv">${rows}${paid}</dl>${prompt}</div>`;
+  }
+
+  function renderFiles() {
+    dockTools.innerHTML = "";
+    const files = (run.artifacts || []).map((item) => {
+      const url = item.url?.startsWith("/api/library/") ? item.url
+        : "/api/runs/" + encodeURIComponent(run.id) + "/files/" + encodeURIComponent(item.key);
+      return '<li><a class="btn btn-sm" href="' + esc(url) + '" download>' + icon("file") + esc(item.name) + '</a></li>';
+    }).join("");
+    const sources = (run.data_sources || []).filter(item => item.dataset_id).map(item =>
+      '<li><a class="btn btn-sm" href="#/data?dataset=' + encodeURIComponent(item.dataset_id) + '">' +
+      esc([item.symbol, item.kind, item.interval].filter(Boolean).join(" · ") || item.dataset_id) + '</a>' +
+      (item.sha256 ? ' <code>' + esc(item.sha256) + '</code>' : '') + '</li>'
+    ).join("");
+    const metrics = Object.entries(run.research_metrics || {}).map(([name, value]) =>
+      "<dt>" + esc(t("library.metric." + name)) + "</dt><dd>" +
+      esc(name === "max_drawdown_bound" && isNum(value) ? fmtPct(value * 100, 2) : String(value)) + "</dd>").join("");
+    dockBody.innerHTML = '<div class="dock-pad library-files">' +
+      (run.source_path ? '<p class="muted" dir="ltr">' + esc(run.source_path) + '</p>' : '') +
+      (files ? '<ul class="library-file-links">' + files + '</ul>' : '') +
+      (sources ? '<h4>' + t("dataLib.title") + '</h4><ul class="library-file-links">' + sources + '</ul>' : '') +
+      (run.import_issues?.length ? '<p role="alert">' + esc(run.import_issues.join(" · ")) + '</p>' : '') +
+      (metrics ? '<dl class="kv">' + metrics + '</dl>' : '') +
+      (run.notes_html ? '<article class="prompt-pre library-note markdown-note">' + run.notes_html + '</article>'
+        : run.notes ? '<pre class="prompt-pre library-note">' + esc(run.notes) + '</pre>' : '') + '</div>';
   }
 
   function renderDock() {
     el.querySelectorAll(".dock-tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === state.tab));
-    ({ trades: renderTrades, robust: renderRobust, code: renderCode, params: renderParams }[state.tab] || renderTrades)();
+    ({ trades: renderTrades, robust: renderRobust, code: renderCode, params: renderParams, files: renderFiles }[state.tab] || renderTrades)();
   }
 
   // ---------- 稳健性还在算：轮询进度直到算完 ----------
   function pollRobustness() {
-    if (!run.robustness_pending || destroyed) return;
+    if (run.external || !run.robustness_pending || destroyed) return;
     pollTimer = setTimeout(async () => {
       try {
         const fresh = await api.run(run.id);
@@ -426,11 +630,12 @@ export async function renderReport(el, runId, opts = {}) {
 
   // ---------- 事件 ----------
   el.addEventListener("click", (e) => {
-    const tg = e.target.closest("button, tr[data-trade], th[data-sort]");
+    const tg = e.target.closest("button, tr[data-trade], th[data-sort], .kpi-act");
     if (!tg || !el.contains(tg)) return;
     if (tg.dataset.preset) return applyPreset(tg.dataset.preset);
     if (tg.dataset.tab) { state.tab = tg.dataset.tab; return renderDock(); }
     if (tg.dataset.filter) { state.filter = tg.dataset.filter; return renderTrades(); }
+    if (tg.dataset.pane) return togglePane(tg.dataset.pane);
     if (tg.dataset.sort) {
       const k = tg.dataset.sort;
       state.sort = { key: k, dir: state.sort.key === k ? -state.sort.dir : k === "idx" || k === "entry" || k === "exit" ? 1 : -1 };
@@ -440,13 +645,21 @@ export async function renderReport(el, runId, opts = {}) {
       state.active = +tg.dataset.trade;
       chart?.focusTrade(state.active);
       el.querySelectorAll("tr[data-trade]").forEach((r) => r.classList.toggle("active", +r.dataset.trade === state.active));
+      // 从指标格点过来时（回撤区间里亏得最多的一笔），把表里那一行滚到眼前
+      if (tg.tagName !== "TR") el.querySelector(`tr[data-trade="${state.active}"]`)?.scrollIntoView({ block: "nearest" });
+      opts.onTradeSelect?.();
       return;
     }
     switch (tg.dataset.act) {
+      case "mdd": return toggleDrawdown();
       case "close": return opts.onClose?.();
+      case "ask": return opts.onAsk?.();
+      case "audit": return run.audit ? openAuditDetails(tg, run.audit, { onRecheck: runAudit }) : runAudit();
+      case "audit-run": return runAudit();
+      case "audit-rerun": return opts.onRerunCode?.(run.code, run, { corrected: true });
       case "focus": return opts.onFocusToggle?.();
       case "select": return toggleSelect();
-      case "fit": state.active = null; chart?.focusTrade(-1); chart?.fit(); return;
+      case "fit": state.active = null; chart?.focusTrade(-1); chart?.fit(); opts.onTradeSelect?.(); return;
       case "clear-range": return setRange(null, "all");
       case "log": state.log = !state.log; chart?.setLog(state.log); tg.classList.toggle("on", state.log); return;
       case "copy":
@@ -470,6 +683,9 @@ export async function renderReport(el, runId, opts = {}) {
 
   const onKey = (e) => { if (e.key === "Escape" && state.selectMode) toggleSelect(false); };
   document.addEventListener("keydown", onKey);
+  kpisEl.addEventListener("keydown", (e) => {
+    if ((e.key === "Enter" || e.key === " ") && e.target.classList?.contains("kpi-act")) { e.preventDefault(); e.target.click(); }
+  });
 
   // 拖动调整停靠面板高度
   const resizer = $(".dock-resizer"), dock = $(".dock");
@@ -485,6 +701,7 @@ export async function renderReport(el, runId, opts = {}) {
 
   renderKpis();
   renderInsights();
+  renderAudit();
   renderDock();
   if (opts.range && opts.range !== "all") applyPreset(opts.range);
   pollRobustness();
@@ -496,6 +713,10 @@ export async function renderReport(el, runId, opts = {}) {
       destroyed = true; clearTimeout(pollTimer); chart?.destroy(); document.removeEventListener("keydown", onKey);
     },
     setRange: (key) => applyPreset(key),
+    getRange: () => (state.range ? { ...state.range } : null),
+    // 成交表里选中的那一笔：index 与表里的 # 一致（从 1 起）
+    getActiveTrade: () => (state.active != null && trades[state.active] ? { index: state.active + 1, trade: trades[state.active] } : null),
+    focusRange: (range) => { if (canChart && range) setRange(range, "custom"); },
     openTab: (tab) => { state.tab = tab; renderDock(); },
   };
 }
