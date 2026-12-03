@@ -9,11 +9,13 @@
 JSON 严格合法（inf/NaN 归一为 null），方便将来任何前端/脚本直接解析。
 """
 
+import gzip
 import json
 import math
 import numbers
 import os
 import time
+import threading
 
 from module.modules.file_naming import build_timestamped_filename
 
@@ -43,7 +45,11 @@ _MAX_STORED_EQUITY_SERIES = 4000
 #   robustness_pending        True = 回测已落档、稳健性还在后台计算（算完原地重写为 False）
 OPTIONAL_RECORD_FIELDS = (
     "thread_id", "thread_title", "turn_text", "rules", "review",
-    "robustness_report", "equity_series", "bh_return_pct", "robustness_pending",
+    "robustness_report", "equity_series", "bh_return_pct", "robustness_pending", "data_sources",
+    "lineage",   # 由问询的实验草稿生成时：父报告、来源问询与消息、改了哪些参数
+    "audit",     # 二次审核结果（module/analysis/result_audit.py）
+    "drawdown_series",  # [[unix seconds, conservative drawdown pct], ...]
+    "series_original_count",
 )
 
 
@@ -57,6 +63,15 @@ def _downsample(seq, max_points):
     out = [seq[int(i * step)] for i in range(max_points)]
     out[-1] = seq[-1]   # 始终保留最终权益点
     return out
+
+
+def sample_drawdown(points):
+    sampled = _downsample(points, _MAX_STORED_EQUITY_SERIES)
+    if points:
+        trough = min(points, key=lambda point: point[1])
+        if trough not in sampled:
+            sampled = sorted([*sampled, trough])
+    return sampled
 
 
 def _json_safe(obj):
@@ -113,6 +128,8 @@ def build_run_record(
             continue
         if key == "equity_series":
             value = _downsample(value, _MAX_STORED_EQUITY_SERIES)
+        if key == "drawdown_series":
+            value = sample_drawdown(value)
         record[key] = value
     return record
 
@@ -132,6 +149,47 @@ def save_run_record(record: dict, output_dir: str = RUN_HISTORY_DIR, file_path: 
         json.dump(_json_safe(record), f, ensure_ascii=False, indent=2, default=str, allow_nan=False)
     _replace_with_retry(tmp_path, file_path)
     return file_path
+
+
+_UPDATE_LOCK = threading.Lock()
+
+
+def update_run_record(path, update):
+    """Merge independent audit/robustness updates into the latest durable record."""
+    with _UPDATE_LOCK:
+        record = load_run_record(path)
+        update(record)
+        save_run_record(record, file_path=str(path))
+        return record
+
+
+def save_managed_run(record, output_dir, *, equity, trades, fills=None):
+    """Publish complete detail files before publishing the workbench's summary JSON."""
+    filename = build_timestamped_filename("run", ".json")
+    stem = filename[:-5]
+    record_path = os.path.join(output_dir, filename)
+    artifacts = {}
+    written = []
+    try:
+        details = {"equity": equity, "trades": trades}
+        if fills is not None:
+            details["fills"] = fills
+        for key, value in details.items():
+            name = f"{stem}_{key}.json.gz"
+            path = os.path.join(output_dir, name)
+            with gzip.open(path, "xt", encoding="utf-8") as stream:
+                written.append(path)
+                json.dump(_json_safe(value), stream, ensure_ascii=False, default=str, allow_nan=False)
+            artifacts[key] = name
+        record["artifacts"] = artifacts
+        return save_run_record(record, file_path=record_path)
+    except Exception:
+        for path in written:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
 
 
 def _replace_with_retry(src: str, dst: str, budget: float = 10.0) -> None:

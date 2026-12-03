@@ -36,9 +36,9 @@ function route() {
   view = fresh;
   if (page === "runs" && parts[1] === "compare") current = renderCompare(view, (q.get("ids") || "").split(",").filter(Boolean));
   else if (page === "runs") current = renderRuns(view);
-  else if (page === "data") current = renderData(view);
+  else if (page === "data") current = renderData(view, { dataset: q.get("dataset") });
   else if (page === "settings") current = renderSettings(view);
-  else current = renderStudio(view, { thread: parts[1] || null, run: q.get("run"), tab: q.get("tab"), range: q.get("range") });
+  else current = renderStudio(view, { thread: parts[1] || null, run: q.get("run"), tab: q.get("tab"), range: q.get("range"), source: q.get("source"), report: q.get("report"), ask: q.get("ask") });
 }
 
 function syncToggle() {

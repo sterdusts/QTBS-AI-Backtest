@@ -1,11 +1,14 @@
 """FastAPI 应用：/api/* 接口 + 托管 frontend/ 静态页面。"""
 
 import os
+from pathlib import Path
 import threading
 from contextlib import asynccontextmanager
 
+import pandas as pd
+
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from module.AI.api_config import ENV_PATH
@@ -13,9 +16,17 @@ from module.AI.deepseek_strategy_interpreter import interpret_strategy_with_deep
 from module.modules import fetch_queue
 from module.modules.data_panel import DEFAULT_DATA_DIR, list_local_symbols
 
-from server import market, records
+from server import market, records, run_audit
 from server.i18n import msg
 from server.jobs import JobError, JobManager
+from server.agent_routes import agent_router
+from server.data_catalog import DataCatalog
+from server.data_routes import data_router
+from server.inquiry import InquiryService
+from server.inquiry_routes import inquiry_router
+from server.inquiry_store import InquiryStore
+from server.library_routes import library_router
+from server.strategy_library import StrategyLibrary
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONTEND_DIR = os.path.join(ROOT, "frontend")
@@ -37,10 +48,14 @@ def _lang(request) -> str:
     return request.headers.get("x-qtbs-lang") or "zh"
 
 
-def _enqueue_update(force_integrity=False):
+def _enqueue_update(force_integrity=False, include_futures=False):
     local = list_local_symbols(DEFAULT_DATA_DIR)
     targets = local if local else fetch_queue.DEFAULT_INITIAL_SYMBOLS
     fetch_queue.enqueue(targets, DEFAULT_DATA_DIR, force_integrity=force_integrity)
+    if include_futures:
+        futures = list_local_symbols(market.FUTURES_DATA_DIR)
+        if futures:
+            fetch_queue.enqueue(futures, market.FUTURES_DATA_DIR, force_integrity=force_integrity)
 
 
 def _api_key_configured() -> bool:
@@ -54,7 +69,7 @@ def _api_key_configured() -> bool:
         return False
 
 
-def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> FastAPI:
+def create_app(*, start_background: bool = True, extra_hosts: tuple = (), library_path=None, data_root=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app):
         if start_background:
@@ -64,8 +79,11 @@ def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> Fas
             threading.Thread(target=records.compute_missing_benchmarks, daemon=True, name="qtbs-bh").start()
         yield
 
-    app = FastAPI(title="QTBS", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    jobs = JobManager()
+    app = FastAPI(title="QTBS", docs_url=None, redoc_url=None, openapi_url="/api/openapi.json", lifespan=lifespan)
+    library = StrategyLibrary(library_path or Path(records.runs_dir()).parent / "strategy_library.json")
+    catalog = DataCatalog(data_root or os.getenv("QTBS_DATA_ROOT") or Path(records.runs_dir()).parent / "data_library")
+    jobs = JobManager(destination=library.destination, catalog=catalog)
+    inquiries = InquiryService(InquiryStore(library.index_file.parent / "inquiry.sqlite3"), library, jobs)
     allowed = _ALLOWED_HOSTS | set(extra_hosts)
 
     @app.middleware("http")
@@ -90,7 +108,8 @@ def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> Fas
     def config():
         return {
             "api_key_configured": _api_key_configured(),
-            "models": {"generate": "deepseek-v4-flash", "review": "deepseek-v4-pro", "interpret": "deepseek-v4-flash"},
+            "models": {"generate": "deepseek-v4-flash", "review": "deepseek-v4-pro", "interpret": "deepseek-v4-flash",
+                       "inquiry": "deepseek-v4-pro"},
             "defaults": {"symbol": "BTCUSDT", "timeframe": "4h", "start": "2017-01-01", "initial_cash": 1000,
                          "leverage": 1, "position_size_percent": 100, "fee_rate_percent": 0.05, "slippage_percent": 0},
             "timeframes": ["1m", "5m", "15m", "1h", "4h", "1d"],
@@ -100,25 +119,53 @@ def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> Fas
     # ------------------------------------------------------------ 留档 / 会话
     @app.get("/api/runs")
     def list_runs():
-        return {"runs": records.list_summaries()}
+        return {"runs": records.list_summaries(library.folders())}
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str, request: Request):
         try:
-            return records.detail(run_id)
+            return records.detail(run_id, library.folders())
         except KeyError:
             raise HTTPException(404, msg("run_not_found", _lang(request)))
 
+    @app.post("/api/runs/{run_id}/audit")
+    def audit_run(run_id: str, request: Request):
+        """给旧记录补做二次审核：本机行情上重跑同一窗口再核一遍，结果写回记录。"""
+        try:
+            audit = run_audit.audit_record(run_id, library.folders(), catalog=catalog)
+        except KeyError:
+            raise HTTPException(404, msg("run_not_found", _lang(request))) from None
+        return {"audit": audit}
+
+    @app.get("/api/runs/{run_id}/files/{key}")
+    def get_run_file(run_id: str, key: str, request: Request):
+        try:
+            source = Path(records.path_of(run_id, library.folders())).resolve()
+            path = records.record_files(source, records.load(run_id, library.folders()))[key]
+        except (KeyError, OSError, ValueError):
+            raise HTTPException(404, msg("run_not_found", _lang(request))) from None
+        return FileResponse(path, filename=path.name)
+
     @app.get("/api/threads")
     def list_threads():
-        return {"threads": records.list_threads()}
+        strategies = library.strategies()
+        groups = {thread["id"]: thread for thread in records.list_threads(s["folder"] for s in strategies)}
+        for strategy in strategies:
+            thread = groups.setdefault(strategy["id"], {"runs": [], "last_ts": ""})
+            thread.update(strategy)
+        return {"threads": list(groups.values())}
 
     @app.get("/api/threads/{thread_id}")
     def get_thread(thread_id: str, request: Request):
+        strategies = library.strategies()
+        strategy = next((s for s in strategies if s["id"] == thread_id), None)
         try:
-            return records.thread_detail(thread_id)
+            result = records.thread_detail(thread_id, tuple(s["folder"] for s in strategies))
         except KeyError:
-            raise HTTPException(404, msg("thread_not_found", _lang(request)))
+            if not strategy:
+                raise HTTPException(404, msg("thread_not_found", _lang(request))) from None
+            result = {"id": thread_id, "runs": []}
+        return {**result, **(strategy or {})}
 
     # ------------------------------------------------------------ AI 理解
     @app.post("/api/interpret")
@@ -154,6 +201,27 @@ def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> Fas
             raise HTTPException(400, msg("bad_kind", lang))
         payload = {k: body.get(k) for k in ("thread_id", "thread_title", "turn_text", "description",
                                             "rules", "cfg", "code", "review")}
+        if isinstance(body.get("lineage"), dict):   # 派生关系（问询草稿、按新口径重跑的修正版）
+            payload["lineage"] = body["lineage"]
+            if body["lineage"].get("reason") == "trigger_timing_v2.3":
+                try:
+                    parent_id = body["lineage"]["parent"]["ref"]["run_id"]
+                    if kind != "rerun" or not isinstance(parent_id, str):
+                        raise ValueError()
+                    parent = records.load(parent_id, library.folders())
+                    params = parent["params"]
+                    lo = pd.to_datetime(params["actual_start"], utc=True)
+                    hi = pd.to_datetime(params.get("input_end") or params["actual_end"], utc=True)
+                    count = params.get("input_kline_count", params.get("kline_count"))
+                    if (pd.isna(lo) or pd.isna(hi) or hi < lo or not isinstance(count, int) or count < 100
+                            or params.get("data_binding_version") or payload["code"] != parent["strategy_code"]):
+                        raise ValueError()
+                    payload["replay_window"] = {"start": lo, "end": hi, "count": count,
+                        "futures": (parent.get("metrics") or {}).get("price_market") == "perpetual"}
+                    payload["cfg"] = {**params, "start": lo.date().isoformat(), "end": hi.date().isoformat(),
+                                      "symbol": (params.get("route_symbols") or [params.get("symbol")])[0]}
+                except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                    raise HTTPException(422, msg("replay_window_missing", lang)) from None
         payload["language"] = lang
         try:
             job = jobs.submit(kind, payload)
@@ -188,13 +256,13 @@ def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> Fas
     @app.post("/api/data/update")
     def data_update():
         if not fetch_queue.is_running():
-            _enqueue_update()
+            _enqueue_update(include_futures=True)
         return {"queue": fetch_queue.snapshot()}
 
     @app.post("/api/data/integrity")
     def data_integrity():
         if not fetch_queue.is_running():
-            _enqueue_update(force_integrity=True)
+            _enqueue_update(force_integrity=True, include_futures=True)
         return {"queue": fetch_queue.snapshot()}
 
     @app.get("/api/kline")
@@ -206,6 +274,11 @@ def create_app(*, start_background: bool = True, extra_hosts: tuple = ()) -> Fas
             raise HTTPException(404, msg("no_local_data", _lang(request), symbol=symbol))
         except ValueError as e:
             raise HTTPException(400, str(e))
+
+    app.include_router(library_router(library))
+    app.include_router(data_router(catalog))
+    app.include_router(agent_router(catalog, library, jobs))
+    app.include_router(inquiry_router(inquiries))
 
     # ------------------------------------------------------------ 静态页面（必须最后挂：兜住其余路径）
     if os.path.isdir(FRONTEND_DIR):

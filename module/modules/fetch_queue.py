@@ -22,6 +22,11 @@ K 线数据拉取队列：统一所有拉取路径的串行化、进度状态与
 所以「当前币种」只做活动指示（脉冲），总进度 = 已完成/总数（精确）。
 """
 
+from contextlib import contextmanager
+import errno
+from collections import Counter
+import hashlib
+import os
 import threading
 import time
 
@@ -29,6 +34,7 @@ from module.modules import data_integrity
 from module.modules.Load_real_kline import (
     Obtain_K,
     has_kline_data,
+    kline_market_type,
     normalize_symbol,
 )
 
@@ -57,7 +63,8 @@ _COND = threading.Condition(_LOCK)
 _QUEUE: list = []          # 待拉币种（FIFO，回测按需插队首）
 _QUEUED: set = set()       # 在队列中或正在拉取的币种（去重用）
 _MODE: dict = {}           # symbol -> "initial" | "update"
-_DIR_OF: dict = {}         # symbol -> 拉取目录（总取最新请求目录）
+_DIR_OF: dict = {}         # (symbol, normalized directory, request id) -> pull directory
+_WORK_OF: dict = {}        # 同一个 worker 执行有边界的拉取，避免和增量更新交叉写入
 _ALL: list = []            # 本批登记过的全部币种（顺序，供悬停清单）
 _ERRORS: list = []         # 失败币种
 _ERROR_MSG: dict = {}       # 失败币种 -> 失败原因（异常类型 + 信息，给界面展示）
@@ -77,6 +84,7 @@ def _reset_locked():
     _QUEUED.clear()
     _MODE.clear()
     _DIR_OF.clear()
+    _WORK_OF.clear()
     _ALL.clear()
     _ERRORS.clear()
     _ERROR_MSG.clear()
@@ -97,39 +105,70 @@ def _classify_mode(symbol: str, data_dir: str) -> str:
     return "update" if has_kline_data(symbol, data_dir=data_dir) else "initial"
 
 
-def _register_locked(symbol: str, data_dir: str, front: bool = False,
-                     force_integrity: bool = False) -> None:
-    """在锁内把币种登记进队列（去重）。front=True 插队首（回测优先拉）。
-    force_integrity=True 标记本币种需强制全量完整性检查（手动检查按钮）。
-    _DIR_OF 总取最新请求目录（同名不同目录时以最后请求方为准）。"""
+def _key(symbol, data_dir, request_id=""):
+    return normalize_symbol(symbol), os.path.normcase(os.path.abspath(data_dir)), request_id
+
+
+def _register_locked(key, data_dir, front=False, force_integrity=False, work=None):
     global _TOTAL, _FINISHED_AT
 
-    # 总用最新请求目录：回测 fetch_blocking 要在它自己的目录拿数据，
-    # 不能沿用批量首次登记的目录
-    _DIR_OF[symbol] = data_dir
-
-    if symbol == _CURRENT:
-        # 已在处理中（force 读取点已过）：本轮强制无意义，也不残留标记到下一轮
+    if key == _CURRENT:
         return
-
     if force_integrity:
-        _FORCE_INTEGRITY.add(symbol)   # 只升级、不降级（含已在队列中的币种：升级为强制）
-
-    if symbol in _QUEUED:
-        if front and symbol in _QUEUE:
-            _QUEUE.remove(symbol)
-            _QUEUE.insert(0, symbol)
+        _FORCE_INTEGRITY.add(key)
+    if key in _QUEUED:
+        if front and key in _QUEUE:
+            _QUEUE.remove(key)
+            _QUEUE.insert(0, key)
         return
 
-    _QUEUED.add(symbol)
-    _MODE[symbol] = _classify_mode(symbol, data_dir)
-    _ALL.append(symbol)
+    _DIR_OF[key] = data_dir
+    if work is not None:
+        _WORK_OF[key] = work
+    _QUEUED.add(key)
+    _MODE[key] = _classify_mode(key[0], data_dir)
+    _ALL.append(key)
     _TOTAL += 1
     _FINISHED_AT = None
     if front:
-        _QUEUE.insert(0, symbol)
+        _QUEUE.insert(0, key)
     else:
-        _QUEUE.append(symbol)
+        _QUEUE.append(key)
+
+
+@contextmanager
+def _write_slot(symbol, data_dir):
+    # OS locks are released when the writer exits. Staging and output remain on the same volume.
+    root = os.path.join(data_dir, ".staging")
+    os.makedirs(root, exist_ok=True)
+    suffix = hashlib.sha256(symbol.encode()).hexdigest()[:24]
+    with open(os.path.join(root, f"pull-{suffix}.lock"), "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            expires = time.monotonic() + _BLOCKING_TIMEOUT
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLOCK) or time.monotonic() >= expires:
+                        raise
+                    time.sleep(.15)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _ensure_worker_locked():
@@ -148,13 +187,22 @@ def enqueue(symbols, data_dir, force_integrity: bool = False) -> list:
         _maybe_start_new_batch_locked()
         added = []
         for raw in symbols:
-            symbol = normalize_symbol(raw)
-            if symbol not in _QUEUED and symbol != _CURRENT:
-                added.append(symbol)
-            _register_locked(symbol, data_dir, force_integrity=force_integrity)
+            key = _key(raw, data_dir)
+            if key not in _QUEUED and key != _CURRENT:
+                added.append(key[0])
+            _register_locked(key, data_dir, force_integrity=force_integrity)
         _ensure_worker_locked()
         _COND.notify_all()
         return added
+
+
+def enqueue_bounded(symbol, data_dir, request_id, work) -> None:
+    """Share the writer with normal updates and on-demand backtests."""
+    with _COND:
+        _maybe_start_new_batch_locked()
+        _register_locked(_key(symbol, data_dir, request_id), data_dir, work=work)
+        _ensure_worker_locked()
+        _COND.notify_all()
 
 
 def fetch_blocking(symbol, data_dir, timeout: float = _BLOCKING_TIMEOUT) -> None:
@@ -165,17 +213,17 @@ def fetch_blocking(symbol, data_dir, timeout: float = _BLOCKING_TIMEOUT) -> None
     只由 worker 加一次。不暂停后台批量（原子写保证读写并行安全）。
     超时后放行回测（用现有数据，见模块文档与契约）。
     """
-    symbol = normalize_symbol(symbol)
+    key = _key(symbol, data_dir)
 
     with _COND:
         _maybe_start_new_batch_locked()
-        _register_locked(symbol, data_dir, front=True)
+        _register_locked(key, data_dir, front=True)
         _ensure_worker_locked()
         _COND.notify_all()
 
     deadline = time.time() + timeout
     with _COND:
-        while (symbol in _QUEUE) or (_CURRENT == symbol):
+        while key in _QUEUE or _CURRENT == key:
             remaining = deadline - time.time()
             if remaining <= 0:
                 break
@@ -194,24 +242,30 @@ def _run():
             _CURRENT = cand
             gen = _GEN
             data_dir = _DIR_OF.get(cand)
+            work = _WORK_OF.pop(cand, None)
+            symbol = cand[0]
             force_integrity = cand in _FORCE_INTEGRITY
             _FORCE_INTEGRITY.discard(cand)
 
         ok = False
         err_msg = ""
         try:
-            # 先检查/修复缺口（白名单控开销），再增量更新。完整性这步最佳努力——
-            # 失败只吞掉、绝不阻断正常更新（数据可用性优先）。force_integrity=True
-            # （手动按钮）忽略白名单全量重查。
-            if _INTEGRITY_ENABLED and data_dir:
-                try:
-                    data_integrity.check_and_repair(cand, data_dir, force=force_integrity)
-                except Exception:
-                    pass
-            Obtain_K(cand, save_dir=data_dir)
-            ok = bool(has_kline_data(cand, data_dir=data_dir))
-            if not ok:
-                err_msg = "下载结束但本地没有数据文件（交易对不存在或网络错误）"
+            with _write_slot(symbol, data_dir):
+                if work is not None:
+                    err_msg = work() or ""
+                    ok = not err_msg
+                else:
+                    if _INTEGRITY_ENABLED and data_dir:
+                        try:
+                            data_integrity.check_and_repair(
+                                symbol, data_dir, force=force_integrity, market_type=kline_market_type(data_dir),
+                            )
+                        except Exception:
+                            pass
+                    result = Obtain_K(symbol, save_dir=data_dir)
+                    ok = bool(has_kline_data(symbol, data_dir=data_dir)) and not getattr(result, "empty", False)
+                    if not ok:
+                        err_msg = "未取得可确认的更新（交易对不可用或网络错误）。已有本地文件保留。"
         except Exception as e:
             err_msg = f"{type(e).__name__}: {e}"[:300]
             # 注：原子写在重试预算耗尽时会抛 Load_real_kline.AtomicWriteConflict
@@ -258,16 +312,28 @@ def snapshot() -> dict:
             and _FINISHED_AT is not None
             and (time.time() - _FINISHED_AT) < _FINISHED_HOLD_SECONDS
         )
+        repeated = {symbol for symbol, count in Counter(key[0] for key in _ALL).items() if count > 1}
+
+        def label(key):
+            if key is None:
+                return None
+            symbol, directory, request_id = key
+            if request_id:
+                return f"{symbol} ({request_id[:8]})"
+            if symbol in repeated:
+                return f"{symbol} ({kline_market_type(directory)})"
+            return symbol
+
         return {
             "running": running,
             "recently_done": recently_done,
             "total": _TOTAL,
             "done": _DONE,
-            "current": _CURRENT,
+            "current": label(_CURRENT),
             "current_mode": _MODE.get(_CURRENT) if _CURRENT else None,
-            "symbols": [(s, _MODE.get(s, "update")) for s in _ALL],
-            "errors": list(_ERRORS),
-            "error_messages": dict(_ERROR_MSG),
+            "symbols": [(label(key), _MODE.get(key, "update")) for key in _ALL],
+            "errors": [label(key) for key in _ERRORS],
+            "error_messages": {label(key): error for key, error in _ERROR_MSG.items()},
         }
 
 

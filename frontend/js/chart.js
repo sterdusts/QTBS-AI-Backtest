@@ -3,7 +3,7 @@
 // 用 lightweight-charts 5.x 的分格（pane）：每格有自己的价格轴，刻度只占本格高度，
 // 十字光标的读数也跟着所在的格（4.x 只能把三层叠在一条价格轴上，价格刻度会贯穿全图）。
 import { cssVar, alpha } from "./theme.js";
-import { fmtTime, fmtNum, fmtMoney, fmtPct, parseTime } from "./format.js";
+import { fmtTime, fmtNum, fmtMoney, fmtPct, fmtMult, parseTime } from "./format.js";
 import { t, getLang } from "./i18n.js";
 
 // 图表坐标刻度的语言（阿拉伯语保留拉丁数字，与界面其他数字一致）
@@ -64,7 +64,7 @@ function floorIdx(arr, x, key = (v) => v) {
  *   bars：单标的 K 线 [[t,o,h,l,c,v]]；lines：多标的（组合）各自的 K 线。
  *   两者都没有数据时只画权益和回撤两格（买卖点标在权益线上），时间轴取权益的时间点。
  */
-export function createRunChart(wrap, { bars, lines, equity, trades, initialCash, onSelect }) {
+export function createRunChart(wrap, { bars, lines, equity, drawdown, drawdownLabel, trades, initialCash, onSelect }) {
   if (!LWC) { wrap.innerHTML = noLib(); return null; }
 
   // ---- 数据 ----
@@ -94,13 +94,14 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
   wrap.innerHTML = `
     <div class="chart-host"></div>
     <div class="chart-legend"></div>
-    <div class="pane-label" data-pane="eq"><span><i style="border-color:var(--accent)"></i>${t("chart.equity")}</span>${hasPrice ? `<span><i style="border-color:var(--text-3);border-top-style:dashed"></i>${multi ? t("kpi.ewHold") : t("kpi.hold")}</span>` : ""}<span class="scale-tag"></span></div>
-    <div class="pane-label" data-pane="dd">${t("chart.drawdown")}</div>
+    <div class="pane-label" data-pane="eq"><span><i style="border-color:var(--accent)"></i>${t("chart.equity")}</span>${hasPrice ? `<span><i style="border-color:var(--text-3);border-top-style:dashed"></i>${multi ? t("kpi.ewHold") : t("kpi.hold")}</span>` : ""}<span class="scale-tag"></span>${hasPrice ? `<span class="eq-ratio" title="${t("chart.vsHoldTip")}"></span>` : ""}</div>
+    <div class="pane-label" data-pane="dd">${drawdownLabel || t("chart.drawdown")}</div>
     <div class="sel-layer"><div class="sel-band" hidden></div></div>`;
   const host = wrap.querySelector(".chart-host");
   const legend = wrap.querySelector(".chart-legend");
   const layer = wrap.querySelector(".sel-layer");
   const band = wrap.querySelector(".sel-band");
+  const ratioEl = wrap.querySelector(".eq-ratio");
   const markerTag = document.createElement("span");
   markerTag.className = "muted";
 
@@ -117,8 +118,9 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
     for (const [tm] of equity) if (closeAt.has(tm)) bhData.push({ time: tm, value: initialCash * closeAt.get(tm) / base });
   }
   const eqData = equity.map(([tm, v]) => ({ time: tm, value: v }));
-  let peak = -Infinity;
-  const ddData = equity.map(([tm, v]) => { peak = Math.max(peak, v); return { time: tm, value: peak > 0 ? (v / peak - 1) * 100 : 0 }; });
+  let peak = initialCash;
+  const ddData = drawdown?.length ? drawdown.map(([time, value]) => ({ time, value }))
+    : equity.map(([tm, v]) => { peak = Math.max(peak, v); return { time: tm, value: peak > 0 ? (v / peak - 1) * 100 : 0 }; });
   const snap = (tm) => { const i = floorIdx(times, tm); return i >= 0 ? times[i] : null; };
 
   // ---- 图表：每个分格一条右侧价格轴 ----
@@ -160,20 +162,42 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
   panes[PANE.eq].setStretchFactor(STRETCH.eq);
   panes[PANE.dd].setStretchFactor(STRETCH.dd);
 
+  // ---- 单独查看某几格：关掉的格压到几乎没有高度、隐藏其中的线（分格本身不删，打开时原样恢复）。
+  // 价格轴不能关：图表库按第一格的右轴决定整张图有没有右轴，其他格的轴被关掉后排版时会抛
+  // 「Value is null」，分格高度就停在出错前的样子（关回撤后再开 K 线，K 线格一直被压扁）。
+  // 压扁的格只有 2px，轴上本来也画不出刻度。
+  const paneSeries = { price: cS ? [cS] : lineSeries.map((l) => l.s), eq: [eqS, bhS].filter(Boolean), dd: [ddS] };
+  const paneKeys = Object.keys(PANE);
+  let paneVis = Object.fromEntries(paneKeys.map((k) => [k, true]));
+  function setPanes(vis) {
+    paneVis = Object.fromEntries(paneKeys.map((k) => [k, vis?.[k] !== false]));
+    if (!paneKeys.some((k) => paneVis[k])) paneVis[paneKeys[0]] = true;
+    const ps = chart.panes();
+    for (const k of paneKeys) {
+      const on = paneVis[k];
+      ps[PANE[k]].setStretchFactor(on ? STRETCH[k] : 0.0001);
+      paneSeries[k].forEach((s) => s.applyOptions({ visible: on }));
+      wrap.querySelector(`[data-pane="${k}"]`)?.toggleAttribute("hidden", !on);
+    }
+    // 图表库下一帧才按新比例重排分格，标签位置要等它排完再量
+    requestAnimationFrame(() => requestAnimationFrame(layout));
+  }
+
   // ---- 买卖点（单标的画在 K 线上，没有 K 线时画在权益线上；组合不画）：
   // 全景时几百个点会糊成一片，可见点数超过阈值就只画聚焦的那一笔 ----
-  const markS = cS || (hasPrice ? null : eqS);
+  const markS = trades.length ? cS || (hasPrice ? null : eqS) : null;
   const markApi = markS ? LWC.createSeriesMarkers(markS, []) : null;
   let focusIdx = null;
   const MARKER_MAX_BARS = 1600;
   let dense = true;
+  let highlight = null;   // 标出最大回撤区间时：这段时间里持有过的交易，缩放到全景也照样画买卖点
   function markers() {
     if (!markApi) return;
     const up = cssVar("--up"), down = cssVar("--down"), acc = cssVar("--accent");
-    if (dense && (focusIdx == null || focusIdx < 0)) { markApi.setMarkers([]); return; }
+    if (dense && !highlight && (focusIdx == null || focusIdx < 0)) { markApi.setMarkers([]); return; }
     const ms = [];
     trades.forEach((tr, i) => {
-      if (dense && i !== focusIdx) return;
+      if (highlight ? !highlight.has(i) && i !== focusIdx : dense && i !== focusIdx) return;
       const et = snap(parseTime(tr.entry_time)), xt = snap(parseTime(tr.exit_time));
       const long = tr.side !== "short";
       const f = i === focusIdx;
@@ -208,13 +232,15 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
 
   // ---- 图例（十字光标读数） ----
   const eqTimes = eqData.map((d) => d.time);
+  const ddTimes = ddData.map((d) => d.time);
   function legendAt(idx) {
     const tm = times[Math.max(0, Math.min(times.length - 1, idx))];
     const ei = floorIdx(eqTimes, tm);
     const ev = ei >= 0 ? eqData[ei].value : null;
     const bi = floorIdx(bhData, tm, (d) => d.time);
     const bv = bi >= 0 ? bhData[bi].value : null;
-    const dv = ei >= 0 ? ddData[ei].value : null;
+    const di = floorIdx(ddTimes, tm);
+    const dv = di >= 0 ? ddData[di].value : null;
     let price = "";
     if (multi) {
       price = lineSets.map((l) => {
@@ -228,8 +254,13 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
     }
     const hold = hasPrice ? `<span>${t("chart.holdShort")} <b>${fmtMoney(bv)}</b></span>` : "";
     legend.innerHTML = `<span>${fmtTime(tm)}</span>${price}
-      <span>${t("chart.eq")} <b>${fmtMoney(ev)}</b></span>${hold}<span>${t("chart.drawdown")} <b class="down">${dv == null ? "—" : fmtPct(dv, 1)}</b></span>`;
+      <span>${t("chart.eq")} <b>${fmtMoney(ev)}</b></span>${hold}<span>${drawdownLabel || t("chart.drawdown")} <b class="down">${dv == null ? "—" : fmtPct(dv, 1)}</b></span>`;
     legend.appendChild(markerTag);
+    // 权益格里标出两条线此刻的差距：策略权益是持有的几倍、高出 / 落后多少
+    if (ratioEl) {
+      const k = Number.isFinite(ev) && Number.isFinite(bv) && bv > 0 ? ev / bv : null;
+      ratioEl.innerHTML = k == null ? "" : `${t("chart.vsHold")} <b class="${k >= 1 ? "up" : "down"}">${fmtMult(k)}</b> <span>${fmtPct((k - 1) * 100, k >= 10 ? 0 : 1)}</span>`;
+    }
   }
   legendAt(times.length - 1);
   chart.subscribeCrosshairMove((p) => {
@@ -248,9 +279,11 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
     const hs = chart.panes().map((p) => p.getHeight());
     const paneTop = (i) => hs.slice(0, i).reduce((a, h) => a + h + 1, 0);   // 分隔线 1px
     const put = (sel, y) => { const el = wrap.querySelector(sel); if (el) el.style.top = `${Math.round(y)}px`; };
-    // 没有 K 线时权益是最上面一格，标签放到十字光标读数那一行下面，免得叠在一起
-    put('[data-pane="eq"]', PANE.eq === 0 ? legend.offsetTop + legend.offsetHeight + 4 : paneTop(PANE.eq) + 4);
-    put('[data-pane="dd"]', paneTop(PANE.dd) + 4);
+    // 最上面一格（没有 K 线、或 K 线格被关掉时）的标签放到十字光标读数那一行下面，免得叠在一起
+    const belowLegend = legend.offsetTop + legend.offsetHeight + 4;
+    const labelTop = (k) => Math.max(paneTop(PANE[k]) + 4, paneTop(PANE[k]) < belowLegend ? belowLegend : 0);
+    put('[data-pane="eq"]', labelTop("eq"));
+    put('[data-pane="dd"]', labelTop("dd"));
     layer.style.right = `${rightW}px`;
     layer.style.bottom = `${axisH}px`;
     positionBand();
@@ -285,7 +318,7 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
     if (!lr || !markApi) return;
     const nowDense = lr.to - lr.from > MARKER_MAX_BARS;
     if (nowDense !== dense) { dense = nowDense; markers(); }
-    markerTag.textContent = dense ? `· ${t("chart.zoomForMarkers")}` : "";
+    markerTag.textContent = dense && !highlight ? `· ${t("chart.zoomForMarkers")}` : "";
   });
 
   let drag = null, hint = null;
@@ -319,14 +352,38 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
     } else if (!on && hint) { hint.remove(); hint = null; }
   }
 
-  function setSelection(from, to, { zoom = true } = {}) {
+  function setSelection(from, to, { zoom = true, kind = null } = {}) {
     const a = Math.max(0, floorIdx(times, from)), b = Math.max(0, floorIdx(times, to));
     sel = { from: Math.min(a, b), to: Math.max(a, b) };
+    band.classList.toggle("dd", kind === "mdd");
     if (zoom) {
       const pad = Math.max(10, Math.round((sel.to - sel.from) * 0.08));
       ts.setVisibleLogicalRange({ from: sel.from - pad, to: sel.to + pad });
     }
     positionBand();
+  }
+
+  // ---- 最大回撤区间：权益线上标峰值、谷底、回到峰值，峰值权益画一条虚线；区间内持有过的交易画买卖点 ----
+  // 标记挂在权益线上（没有 K 线、买卖点已经占了权益线时挂到回撤格），时间对齐到权益曲线上最近的点
+  const ddMarkS = markS === eqS ? ddS : eqS;
+  const ddMarkApi = LWC.createSeriesMarkers(ddMarkS, []);
+  let ddLine = null;
+  function markDrawdown(win) {
+    if (ddLine) { eqS.removePriceLine(ddLine); ddLine = null; }
+    highlight = win?.trades ? new Set(win.trades) : null;
+    markers();
+    if (!win) { ddMarkApi.setMarkers([]); return; }
+    const up = cssVar("--up"), down = cssVar("--down");
+    const at = (tm) => { const i = floorIdx(eqTimes, tm); return i >= 0 ? eqTimes[i] : null; };
+    const ms = [
+      { time: at(win.from), position: "aboveBar", shape: "arrowDown", color: down, text: t("chart.ddPeak") },
+      { time: at(win.to), position: "belowBar", shape: "arrowUp", color: down, text: `${t("chart.ddTrough")} ${fmtPct(win.pct, 1)}` },
+    ];
+    if (win.recovered != null) ms.push({ time: at(win.recovered), position: "aboveBar", shape: "circle", color: up, text: t("chart.ddRecover") });
+    ddMarkApi.setMarkers(ms.filter((x) => x.time != null).sort((a, b) => a.time - b.time));
+    if (isFinite(win.peakEq)) {
+      ddLine = eqS.createPriceLine({ price: win.peakEq, color: alpha(down, 0.7), lineWidth: 1, lineStyle: LWC.LineStyle.Dashed, axisLabelVisible: true, title: t("chart.ddPeak") });
+    }
   }
 
   function focusTrade(i) {
@@ -354,8 +411,9 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
 
   return {
     range: () => ({ from: times[0], to: times[times.length - 1] }),
-    setSelectMode, setSelection, focusTrade, setLog,
-    clearSelection() { sel = null; positionBand(); },
+    setSelectMode, setSelection, focusTrade, setLog, markDrawdown, setPanes,
+    panes: () => paneKeys.slice(),
+    clearSelection() { sel = null; band.classList.remove("dd"); positionBand(); },
     fit: () => ts.fitContent(),
     destroy() {
       if (disposed) return;   // 可重复调用：图表库对已移除的图再 remove 会抛错
@@ -366,12 +424,12 @@ export function createRunChart(wrap, { bars, lines, equity, trades, initialCash,
 }
 
 /** 回测记录对比图：多条净值倍数曲线（对数坐标） */
-export function createCompareChart(host, series) {
+export function createCompareChart(host, series, { log = true } = {}) {
   if (!LWC) { host.innerHTML = noLib(); return null; }
   const chart = LWC.createChart(host, {
     autoSize: true,
     layout: { fontFamily: getComputedStyle(document.body).fontFamily, fontSize: 11 },
-    rightPriceScale: { borderVisible: false, mode: LWC.PriceScaleMode.Logarithmic },
+    rightPriceScale: { borderVisible: false, mode: log ? LWC.PriceScaleMode.Logarithmic : LWC.PriceScaleMode.Normal },
     timeScale: { borderVisible: false, minBarSpacing: 0.01 },
     localization: { locale: chartLocale(), timeFormatter: (s) => fmtTime(s), priceFormatter: (p) => "×" + fmtNum(p, p >= 100 ? 0 : 2) },
   });

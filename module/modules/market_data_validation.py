@@ -1,10 +1,24 @@
 """Backtest market-data validation shared by the single and portfolio engines."""
 
+import hashlib
+
 import numpy as np
 import pandas as pd
 
 
 OHLC_COLUMNS = ("open", "high", "low", "close")
+
+
+def price_fingerprint(frame):
+    """Version the timestamps, OHLC and strategy-visible volume for these bars."""
+    digest = hashlib.sha256(b"qtbs-ohlcv-v1")
+    times = frame.index.as_unit("ns").asi8.astype("<i8", copy=False)
+    values = frame.reindex(columns=[*OHLC_COLUMNS, "volume"]).to_numpy(dtype="<f8")
+    # Canonicalize NaN payloads in aligned portfolio frames.
+    values = np.where(np.isnan(values), np.nan, values).astype("<f8", copy=False)
+    digest.update(times.tobytes())
+    digest.update(values.tobytes(order="C"))
+    return digest.hexdigest()
 
 
 def validate_backtest_frame(

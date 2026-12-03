@@ -110,6 +110,44 @@ def max_consecutive_count(values, condition_func) -> int:
     return max_count
 
 
+DRAWDOWN_WINDOW_KEYS = (
+    "max_drawdown_peak_time", "max_drawdown_trough_time", "max_drawdown_recovery_time",
+    "max_drawdown_peak_equity", "max_drawdown_trough_equity",
+)
+
+
+def _time_text(value):
+    return str(pd.Timestamp(value))[:19] if value is not None else None
+
+
+def drawdown_trace(equity_curve):
+    """Conservative bar envelope with the same peak and trough as the report KPI."""
+    best = np.array([row.get("equity_best", row.get("equity_close", row["equity"]))
+                     for row in equity_curve], dtype=float)
+    worst = np.array([row.get("equity_worst", row["equity"]) for row in equity_curve], dtype=float)
+    peak = np.maximum.accumulate(best)
+    peak = np.where(peak <= 0, np.nan, peak)
+    return best, worst, peak, (worst - peak) / peak
+
+
+def _drawdown_window(equity_curve, best, worst, peak, drawdown_full):
+    """最大回撤的起止（口径与 max_drawdown_pct 相同：峰值取盘中最有利权益，谷底取盘中最不利权益）：
+    峰值所在根、谷底所在根、谷底之后权益第一次回到该峰值的那根（还没回到为 None），以及峰值 / 谷底权益。
+    前端据此在图上标出最大回撤区间；留档的权益曲线是抽样的，自己算会错过谷底那根。"""
+    trough = int(np.nanargmin(drawdown_full))
+    peak_value = float(peak[trough])
+    start = int(np.argmax(best[: trough + 1] >= peak_value))
+    after = np.nonzero(best[trough + 1:] >= peak_value)[0]
+    recovery = trough + 1 + int(after[0]) if len(after) else None
+    return {
+        "max_drawdown_peak_time": _time_text(equity_curve[start].get("time")),
+        "max_drawdown_trough_time": _time_text(equity_curve[trough].get("time")),
+        "max_drawdown_recovery_time": _time_text(equity_curve[recovery].get("time")) if recovery is not None else None,
+        "max_drawdown_peak_equity": peak_value,
+        "max_drawdown_trough_equity": float(worst[trough]),
+    }
+
+
 def calculate_metrics(
     equity_curve,
     trades,
@@ -121,28 +159,12 @@ def calculate_metrics(
     else:
         total_return_pct = (final_equity / initial_cash - 1) * 100
 
-    # 一次遍历同时取 worst/best，避免对逐根 dict 列表扫两遍
-    worst_list = []
-    best_list = []
-    for x in equity_curve:
-        eq = x["equity"]
-        worst_list.append(x.get("equity_worst", eq))
-        best_list.append(x.get("equity_best", x.get("equity_close", eq)))
-
-    worst_equity_values = np.array(worst_list, dtype=float)
-    best_equity_values = np.array(best_list, dtype=float)
-
-    if len(worst_equity_values) > 0:
-        # 峰值取盘中最有利权益、谷底取盘中最不利权益：两侧都按对账户
-        # 最严苛的口径。峰值若也用 worst，由收盘/有利极值创出的真实峰
-        # 会被忽略，回撤被系统性低估
-        peak = np.maximum.accumulate(best_equity_values)
-        peak = np.where(peak <= 0, np.nan, peak)
-        drawdown = (worst_equity_values - peak) / peak
-        drawdown = drawdown[~np.isnan(drawdown)]
-        max_drawdown_pct = float(drawdown.min() * 100) if len(drawdown) > 0 else 0.0
-    else:
-        max_drawdown_pct = 0.0
+    best, worst, peak, drawdown_full = drawdown_trace(equity_curve)
+    drawdown_window = {}
+    drawdown = drawdown_full[np.isfinite(drawdown_full)]
+    max_drawdown_pct = float(drawdown.min() * 100) if len(drawdown) else 0.0
+    if max_drawdown_pct < 0:
+        drawdown_window = _drawdown_window(equity_curve, best, worst, peak, drawdown_full)
 
     annual_return_pct = 0.0
     sharpe_ratio = 0.0
@@ -206,6 +228,7 @@ def calculate_metrics(
             "final_equity": final_equity,
             "total_return_pct": total_return_pct,
             "max_drawdown_pct": max_drawdown_pct,
+            **drawdown_window,
             "annual_return_pct": annual_return_pct,
             "sharpe_ratio": sharpe_ratio,
 
@@ -260,6 +283,7 @@ def calculate_metrics(
         "final_equity": final_equity,
         "total_return_pct": total_return_pct,
         "max_drawdown_pct": max_drawdown_pct,
+        **drawdown_window,
         "annual_return_pct": annual_return_pct,
         "sharpe_ratio": sharpe_ratio,
 

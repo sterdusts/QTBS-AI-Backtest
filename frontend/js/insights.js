@@ -27,13 +27,13 @@ export const OOS_INSIGHT = { ok: ["good", "oosOk"], weak: ["warn", "oosWeak"], l
 /**
  * @param {object} m   metrics（回测指标）
  * @param {object} ctx { bh: 同区间买入持有收益%, leverage, robustness }
- * @returns {{level:'danger'|'warn'|'good'|'info', text:string, short:string}[]}
+ * @returns {{key:string, level:'danger'|'warn'|'good'|'info', text:string, short:string}[]}
  */
 export function buildInsights(m = {}, ctx = {}) {
   const out = [];
   const ret = m.total_return_pct, dd = m.max_drawdown_pct, n = m.trade_count;
   const lev = ctx.leverage ?? m.leverage;
-  const push = (level, key, p = {}) => out.push({ level, short: t(`ins.${key}.short`, p), text: t(`ins.${key}`, p) });
+  const push = (level, key, p = {}) => out.push({ key, level, short: t(`ins.${key}.short`, p), text: t(`ins.${key}`, p) });
 
   if (isNum(m.liquidation_count) && m.liquidation_count > 0) push("danger", "liq", { n: m.liquidation_count });
 
@@ -64,3 +64,6 @@ export function buildInsights(m = {}, ctx = {}) {
 }
 
 export const INSIGHT_ICON = { danger: "alert", warn: "alert", good: "check", info: "info" };
+
+/** 报告里指标格已经写明的判读（回撤幅度、相对持有的倍数），报告的提示行不再重复 */
+export const SHOWN_IN_KPIS = new Set(["dd", "beat", "lose"]);

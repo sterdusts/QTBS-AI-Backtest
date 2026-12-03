@@ -296,3 +296,259 @@ def test_active_jobs_and_stop_robustness(client, runs_dir, monkeypatch):
     assert run["robustness_pending"] is False
     assert run["robustness"]["available"] is False and run["robustness"]["reason_key"] == "stopped"
     assert client.get("/api/jobs").json()["jobs"] == []
+
+
+# ---------------------------------------------------------------- 策略库 / 文件引用
+
+def test_import_report_outside_library_and_relink(client, tmp_path):
+    from pathlib import Path
+
+    external = tmp_path / "外部引擎"
+    external.mkdir()
+    equity = external / "curve.csv"
+    equity.write_text("timestamp,equity\n1704067200000,100\n1704153600000,107\n", encoding="utf-8")
+    report = external / "结果.json"
+    report.write_text(json.dumps({
+        "record_version": "qtbs-report-v1", "title": "外部回测", "params": {"initial_cash": 100},
+        "metrics": {"total_return_pct": 7}, "artifacts": {"equity": "curve.csv", "secret": "../outside.txt"},
+    }), encoding="utf-8")
+    (tmp_path / "outside.txt").write_text("not a report artifact", encoding="utf-8")
+
+    body = {"kind": "file", "path": str(report)}
+    source_id = client.post("/api/library/sources", json=body).json()["id"]
+    assert client.post("/api/library/sources", json=body).json()["id"] == source_id
+    source = f"/api/library/sources/{source_id}"
+    assert client.get(source).json()["reports"][0]["id"] == "file"
+    route = source + "/reports/file"
+    result = client.get(route).json()
+    assert result["title"] == "外部回测"
+    assert result["equity_series"] == [[1704067200, 100], [1704153600, 107]]
+    assert client.get(route + "/files/equity").content == equity.read_bytes()
+    assert client.get(route + "/files/secret").status_code == 404
+
+    manifest = json.loads(report.read_text(encoding="utf-8"))
+    manifest["metrics"]["final_equity"] = 175
+    manifest["audit"] = {"version": 2, "status": "passed"}
+    report.write_text(json.dumps(manifest), encoding="utf-8")
+    conflict = client.get(route).json()
+    assert not conflict["equity_series"] and conflict["import_issues"]
+    assert conflict["audit"] is None
+    assert client.get(route + "/files/equity").content == equity.read_bytes()
+
+    moved = external / "移动后的结果.json"
+    report.rename(moved)
+    assert client.get("/api/library/sources").json()["sources"][0]["missing"] is True
+    assert client.put(source, json={"path": str(moved)}).json()["id"] == source_id
+    assert Path(client.get(route).json()["source_path"]) == moved
+    manifest["report_type"] = "evidence"
+    moved.write_text(json.dumps(manifest), encoding="utf-8")
+    evidence = client.get(route).json()
+    assert evidence["kind"] == "evidence" and evidence.get("total_return_pct") is None
+    assert not evidence["equity_series"]
+    assert client.delete(source).json()["removed"]
+    assert moved.is_file() and equity.is_file()
+
+
+def test_research_folder_preserves_ledger_and_evidence(client, tmp_path):
+    research = tmp_path / "第一次研究"
+    a04 = research / "alphas" / "A04_对冲"
+    evidence = research / "alphas" / "A63_赎回" / "M03_父块"
+    a04.mkdir(parents=True)
+    evidence.mkdir(parents=True)
+    (research / "registry.json").write_text("{}", encoding="utf-8")
+    (a04 / "results.json").write_text(json.dumps({
+        "id": "A04", "name": "对冲", "cycle": {"net_return": .12, "final_equity": 112000, "funding_paid": -267},
+    }, ensure_ascii=False), encoding="utf-8")
+    (a04 / "cycle_equity.csv").write_text("timestamp,equity\n1609459200000,100000\n1609462800000,112000\n", encoding="utf-8")
+    (a04 / "cycle_transactions.csv").write_text("time,notional\n2021-01-01T00:00:00Z,50000\n", encoding="utf-8")
+    (evidence / "研究记录.md").write_text("# 父块篮子\n历史收益未知。", encoding="utf-8")
+    source_id = client.post("/api/library/sources", json={"kind": "folder", "path": str(research)}).json()["id"]
+    source = f"/api/library/sources/{source_id}"
+    entries = client.get(source).json()["reports"]
+    cycle = next(item for item in entries if item["kind"] == "study")
+    proof = next(item for item in entries if item["kind"] == "evidence")
+    result = client.get(source + "/reports/" + cycle["id"]).json()
+    assert result["params"]["initial_cash"] == 100000
+    assert result["research_metrics"]["funding_paid"] == -267
+    assert {file["key"] for file in result["artifacts"]} == {"record", "equity", "ledger"}
+    proof = client.get(source + "/reports/" + proof["id"]).json()
+    assert "父块篮子" in proof["notes"] and proof["metrics"] == {}
+
+
+def test_managed_backtest_saves_to_chosen_folder_and_lists_history(client, runs_dir, tmp_path, monkeypatch):
+    import gzip
+    from pathlib import Path
+
+    df = build_synthetic_kline(periods=1200)
+
+    def fake_load(code, symbol, timeframe, start, end, **_):
+        return {"route_version": 1, "route_symbols": ["BTCUSDT"], "strategy_code": code, "timeframe": timeframe,
+                "data": None, "df": df, "display_symbol": "BTCUSDT", "price_market": "spot"}
+
+    monkeypatch.setattr(jobs_mod, "load_for_backtest", fake_load)
+    monkeypatch.setattr(jobs_mod, "save_strategy_code_audit", lambda code: None)
+    monkeypatch.setattr("module.analysis.robustness.load_for_backtest", fake_load)
+    legacy_id = "2026-12-01_10-00-00_UTC_aaaaaaaa"
+    original = _write_record(runs_dir, legacy_id)
+    original_bytes = original.read_bytes()
+    parent = tmp_path / "独立策略目录"
+    parent.mkdir()
+    create = client.post("/api/library/strategies", json={"title": "文件夹测试", "parent": str(parent)})
+    assert create.status_code == 201, create.text
+    strategy = create.json()
+    folder = Path(strategy["folder"])
+    assert folder.parent == parent and folder.is_dir()
+    assert client.get("/api/threads/" + strategy["id"]).json()["runs"] == []
+    result = client.post("/api/jobs", json={
+        "kind": "rerun", "code": EMA_CODE, "thread_id": strategy["id"], "thread_title": strategy["title"],
+        "cfg": {"start": "2023-01-01", "leverage": 1},
+    })
+    assert result.status_code == 200, result.text
+    job_id = result.json()["id"]
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] in {"done", "error"}:
+            break
+        time.sleep(.08)
+    assert job["status"] == "done", job
+    run_id = job["run_id"]
+    result_url = f"/api/runs/{run_id}"
+    detail = client.get(result_url).json()
+    assert Path(detail["source_path"]).parent == folder
+    assert detail["thread"] == strategy["id"]
+    assert set(r["id"] for r in client.get("/api/runs").json()["runs"]) == {legacy_id, run_id}
+    assert {entry["key"] for entry in detail["artifacts"]} == {"record", "equity", "trades"}
+    points = json.loads(gzip.decompress(client.get(result_url + "/files/equity").content))
+    assert len(points) == 1200 and len(points) > len(detail["equity"])
+    assert original.read_bytes() == original_bytes
+
+# ---------------------------------------------------------------- 成本合计
+
+
+def test_cost_totals_sum_full_trades_file_when_record_is_capped(client, runs_dir):
+    n = run_history._MAX_STORED_TRADES + 20
+    trades = [{"entry_price": 101.0, "entry_raw_price": 100.0, "exit_price": 110.0, "exit_raw_price": 110.0,
+               "entry_notional": 1010.0, "open_fee": 0.5, "close_fee": 0.25} for _ in range(n)]
+    rec = run_history.build_run_record(
+        prompt="成本合计", strategy_code=EMA_CODE, market="crypto",
+        params={"symbol": "BTCUSDT", "route_symbols": ["BTCUSDT"], "contract_version": 1, "timeframe": "4h",
+                "actual_start": "2023-01-01 00:00:00", "actual_end": "2023-06-01 00:00:00",
+                "initial_cash": 1000, "leverage": 1, "fee_rate_percent": 0.05, "slippage_percent": 1},
+        metrics={"total_return_pct": 1.0, "trade_count": n}, chart_file=None,
+        timestamp_utc="2026-12-01 10:00:00 UTC", trades=trades)
+    path = run_history.save_managed_run(rec, str(runs_dir), equity=[1000, 1010], trades=trades)
+    run_id = os.path.basename(path)[len("run_"):-len(".json")]
+    costs = client.get(f"/api/runs/{run_id}").json()["cost_totals"]
+    # 记录里只存了 500 笔，合计改从完整成交文件算；按原始价平仓（止损）的一边没有滑点
+    assert costs["trades"] == n
+    assert costs["fee"] == pytest.approx(0.75 * n)
+    assert costs["slippage"] == pytest.approx(10 * 1.0 * n)
+
+    os.remove(path[:-len(".json")] + "_trades.json.gz")
+    costs = client.get(f"/api/runs/{run_id}").json()["cost_totals"]
+    assert costs == {"capped": True, "kept": run_history._MAX_STORED_TRADES, "trades": n}
+
+
+def test_cost_totals_skip_unknown_legs():
+    assert records.cost_totals([]) is None
+    costs = records.cost_totals([{"open_fee": 1.0, "close_fee": 2.0, "entry_price": 10.0}])
+    assert costs == {"fee": 3.0, "slippage": None, "trades": 1}
+
+
+def test_research_primary_alias_reads_curve_and_keeps_control_out(client, tmp_path):
+    import gzip
+
+    root = tmp_path / "research"
+    alpha = root / "alphas" / "A39_库存加速"
+    alpha.mkdir(parents=True)
+    (root / "registry.json").write_text("{}", encoding="utf-8")
+    (alpha / "results.json").write_text(json.dumps({"id":"A39","results":{"cycle":{
+        "initial_equity":100,"final_equity":85,"net_return":-0.15,"observed_hourly_drawdown":.31,
+        "max_drawdown_bound":.33,
+    }}}), encoding="utf-8")
+    for name, end in (("M01_cycle_primary_equity.csv.gz",85),("M01_cycle_price_control_equity.csv.gz",130)):
+        with gzip.open(alpha / name, "wt", encoding="utf-8") as stream:
+            stream.write(f"timestamp,equity\n1609459200000,100\n1609462800000,{end}\n")
+    (alpha / "研究记录.md").write_text(
+        "## 结果\n\n| 期间 | 净收益 |\n| --- | --- |\n| 牛熊 | **-15%** |\n\n"
+        "<script>example</script>\n\n![证明](https://example.com/image.png)\n"
+        "[原文](https://example.com/report)\n", encoding="utf-8")
+    added = client.post("/api/library/sources", json={"kind":"folder","path":str(root)}).json()
+    source_path = f"/api/library/sources/{added['id']}"
+    index = client.get(source_path).json()
+    item = next(report for report in index["reports"] if report["kind"] == "study")
+    path = source_path + "/reports/" + item["id"]
+    report = client.get(path).json()
+    assert report["equity_series"][-1][1] == 85.0
+    assert report["metrics"]["max_drawdown_pct"] == -31.0
+    assert report["research_metrics"]["max_drawdown_bound"] == .33
+    assert "<table>" in report["notes_html"] and "<strong>-15%</strong>" in report["notes_html"]
+    assert "<script>" not in report["notes_html"] and "<img" not in report["notes_html"]
+    assert 'rel="noopener noreferrer"' in report["notes_html"]
+    with gzip.open(alpha / "M01_cycle_primary_equity.csv.gz", "wt", encoding="utf-8") as stream:
+        stream.write("timestamp,equity\n1609459200000,100\n1609462800000,86\n")
+    mismatched = client.get(path).json()
+    assert not mismatched["equity_series"] and "期末权益" in mismatched["import_issues"][0]
+
+
+def test_cash_only_study_treats_verified_zero_as_result(client, tmp_path):
+    import gzip
+
+    root = tmp_path / "research"
+    alpha = root / "alphas" / "A37_公告冲击"
+    alpha.mkdir(parents=True)
+    (root / "registry.json").write_text("{}", encoding="utf-8")
+    cash = {"initial_equity":100000,"final_equity":100000,"net_return":0,"trades":0,"observed_hourly_drawdown":0}
+    (alpha / "results.json").write_text(json.dumps({
+        "id":"A37","financial_backtest":False,"financial_result_kind":"exact_cash_account_no_entries",
+        "full":cash,"M02":{"results":{"cycle":cash,"full":cash}},
+    }), encoding="utf-8")
+    for phase in ("cycle","full"):
+        with gzip.open(alpha / f"M02_M01_{phase}_cash_equity.csv.gz", "wt", encoding="utf-8") as stream:
+            stream.write("timestamp,equity\n1609459200000,100000\n1609462800000,100000\n")
+    source = client.post("/api/library/sources",json={"kind":"folder","path":str(root)}).json()
+    source_path = f"/api/library/sources/{source['id']}"
+    entries = client.get(source_path).json()["reports"]
+    assert len(entries)==2
+    for entry in entries:
+        result = client.get(source_path + "/reports/" + entry["id"]).json()
+        assert result["metrics"]["total_return_pct"] == 0 and result["metrics"]["trade_count"] == 0
+        assert len(result["equity_series"]) == 2
+
+
+def test_project_report_index_reuses_legacy_id_and_only_reads_project_relative_files(client, tmp_path):
+    root = tmp_path / "project"
+    alpha = root / "alphas" / "A39_库存"
+    out = root / "qtbs_reports"
+    alpha.mkdir(parents=True)
+    out.mkdir()
+    (root / "registry.json").write_text("{}", encoding="utf-8")
+    legacy = alpha / "results.json"
+    legacy.write_text('{"id":"A39","cycle":{"net_return":0.2,"final_equity":120}}', encoding="utf-8")
+    ledger = alpha / "cycle_equity.csv"
+    ledger.write_text("timestamp,equity\n1704067200000,100\n1704070800000,120\n", encoding="utf-8")
+    (tmp_path / "outside.txt").write_text("not a project artifact", encoding="utf-8")
+    source_id = client.post("/api/library/sources", json={"kind":"folder","path":str(root)}).json()["id"]
+    base = f"/api/library/sources/{source_id}"
+    old_id = client.get(base).json()["reports"][0]["id"]
+    (out / "cycle.json").write_text(json.dumps({
+        "record_version":"qtbs-report-v1","report_type":"backtest","title":"A39 标准版",
+        "metrics":{"total_return_pct":20,"final_equity":120},"research":{"result_kind":"historical_model"},
+        "research_metrics":{"max_drawdown_bound":.2},
+        "project_artifacts":{"equity":"alphas/A39_库存/cycle_equity.csv","escape":"../outside.txt"},
+    }, ensure_ascii=False), encoding="utf-8")
+    (out / "proof.json").write_text(json.dumps({
+        "record_version":"qtbs-report-v1","report_type":"evidence","title":"证据",
+    },ensure_ascii=False),encoding="utf-8")
+    (root / "qtbs-report-index.json").write_text(json.dumps({"version":"qtbs-project-v1","reports":[
+        {"id":old_id,"path":"qtbs_reports/cycle.json"},{"id":"A39-notes","path":"qtbs_reports/proof.json"},
+    ]}),encoding="utf-8")
+    listed = client.get(base).json()["reports"]
+    assert [(item["id"], item["kind"]) for item in listed] == [(old_id,"report"),("A39-notes","evidence")]
+    report_path = base + "/reports/" + old_id
+    report = client.get(report_path).json()
+    assert report["equity_series"][-1][1] == 120 and report["research_metrics"]["max_drawdown_bound"] == .2
+    assert client.get(report_path + "/files/equity").content == ledger.read_bytes()
+    assert client.get(report_path + "/files/escape").status_code == 404
+    assert len(client.get("/api/library/reports").json()["runs"]) == 1

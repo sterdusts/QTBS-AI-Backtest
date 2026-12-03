@@ -9,6 +9,7 @@ import pandas as pd
 
 from module.modules.data_panel import DEFAULT_DATA_DIR, TIMEFRAME_TO_PANDAS, load_symbol_kline
 from module.modules.Load_real_kline import normalize_symbol
+from module.modules.market_data_validation import price_fingerprint
 
 FUTURES_DATA_DIR = os.path.join("cryptocurrency_data", "futures_kline_data")
 _OVERVIEW_CACHE: dict = {}   # path -> (mtime, size, item)
@@ -66,9 +67,10 @@ def klines(symbol: str, timeframe: str, start: str | None, end: str | None, mark
     data_dir = FUTURES_DATA_DIR if market == "futures" else DEFAULT_DATA_DIR
     df = load_symbol_kline(symbol, timeframe, data_dir=data_dir, auto_fetch=False)
     if start:
-        df = df[df.index >= pd.Timestamp(start)]
+        df = df[df.index >= pd.to_datetime(start, utc=True).tz_localize(None)]
     if end:
-        df = df[df.index <= pd.Timestamp(end)]
+        df = df[df.index <= pd.to_datetime(end, utc=True).tz_localize(None)]
+    revision = price_fingerprint(df)
     step = -(-len(df) // MAX_BARS) if len(df) > MAX_BARS else 1
     if step > 1:
         # 合并相邻 step 根（不是隔根抽样）：高低点不会被抽丢
@@ -79,7 +81,8 @@ def klines(symbol: str, timeframe: str, start: str | None, end: str | None, mark
         sampled = df
     # pandas 3 的时间分辨率不一定是 ns：用时间差除以 1 秒，不依赖底层单位
     ts = ((sampled.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1)).tolist()
-    cols = [sampled[c].round(8).tolist() for c in ("open", "high", "low", "close", "volume")]
+    cols = [sampled[c].tolist() for c in ("open", "high", "low", "close", "volume")]
     bars = [[t, o, h, lo, c, v] for t, o, h, lo, c, v in zip(ts, *cols)]
     return {"symbol": symbol, "timeframe": timeframe, "market": market, "sampled_every": step,
-            "fields": ["t", "o", "h", "l", "c", "v"], "bars": bars}
+            "fields": ["t", "o", "h", "l", "c", "v"], "bars": bars, "price_fingerprint": revision,
+            "input_bar_count": len(df)}

@@ -138,6 +138,98 @@ def _two_call_consistent(strategy_func, synthetic, version) -> bool:
     return bool(out1["target_position"].equals(out2["target_position"]))
 
 
+LOOKAHEAD_SAMPLES = 16
+_SIGNAL_COLUMNS = ("target_position", "stop_loss_price", "take_profit_price")
+
+
+def _same_value(a, b) -> bool:
+    try:
+        fa, fb = float(a), float(b)
+    except (TypeError, ValueError):
+        return a == b
+    if fa != fa or fb != fb:        # NaN 只和 NaN 相等
+        return fa != fa and fb != fb
+    return abs(fa - fb) <= 1e-9 * max(1.0, abs(fa), abs(fb))
+
+
+def _signal_frame(out, index, version):
+    """策略输出 → 逐行可比的信号表（v1：目标仓位 + 触发价；v2：各标的权重）。"""
+    if version == 2:
+        frame = out if isinstance(out, pd.DataFrame) else pd.DataFrame(out)
+    else:
+        frame = out[[c for c in _SIGNAL_COLUMNS if c in out.columns]]
+    return frame.reindex(index).apply(pd.to_numeric, errors="coerce")
+
+
+def _probe_points(signals: pd.DataFrame, limit: int) -> list:
+    """抽查的行：优先目标仓位 / 触发价发生变化的行（未来函数最常出在这里），再均匀补齐。
+    跳过最前 1/5（指标预热期）和最后一根（截断后与全量相同，查不出东西）。"""
+    n = len(signals)
+    lo, hi = max(1, n // 5), n - 2
+    if hi <= lo:
+        return []
+    changed = signals.ne(signals.shift(1)) & ~(signals.isna() & signals.shift(1).isna())
+    hot = [i for i in np.flatnonzero(changed.any(axis=1).to_numpy()) if lo <= i <= hi]
+    picks = list(dict.fromkeys(hot[:: max(1, len(hot) // (limit // 2 or 1))]))[: limit // 2]
+    for i in np.linspace(lo, hi, limit).astype(int):
+        if len(picks) >= limit:
+            break
+        if int(i) not in picks:
+            picks.append(int(i))
+    return sorted(picks)
+
+
+def lookahead_probe(strategy_func, data, version: int = 1, *, samples: int = LOOKAHEAD_SAMPLES,
+                    budget_seconds: float | None = None) -> dict:
+    """
+    截断探针（未来函数检测）：只给到第 k 根为止的数据时，策略对第 k 行的输出必须与给全量数据时
+    完全相同；不同 ⇒ 第 k 行用到了第 k 根之后的数据（shift(-1)、全样本统计、未来高低点……）。
+
+    契约 v2.3 起触发价与目标仓位同行、从下一根生效，第 i 行可以用到第 i 根收盘为止的数据，
+    所以截断到第 k 根（含）比较第 k 行，对 target_position 和两列触发价是同一把尺子。
+    返回 {ok, checked, issues: [{bar, column, full, truncated}]}；探针自身出错不判违规。
+    """
+    import time
+
+    started = time.time()
+    if version == 2:
+        index = next(iter(data.values())).index
+        full = call_strategy(strategy_func, {s: df.copy(deep=False) for s, df in data.items()}, None)
+    else:
+        index = data.index
+        full = call_strategy(strategy_func, data.copy(deep=False), None)
+    signals = _signal_frame(full, index, version)
+    result = {"ok": True, "checked": 0, "issues": []}
+    if signals.empty:
+        return result
+    for k in _probe_points(signals, samples):
+        if budget_seconds is not None and time.time() - started > budget_seconds:
+            break
+        try:
+            if version == 2:
+                cut = call_strategy(strategy_func, {s: df.iloc[: k + 1].copy() for s, df in data.items()}, None)
+            else:
+                cut = call_strategy(strategy_func, data.iloc[: k + 1].copy(), None)
+            row = _signal_frame(cut, index[: k + 1], version).iloc[-1]
+        except Exception:   # 截短后策略跑不起来（例如要求最少根数）：这一根不算
+            continue
+        result["checked"] += 1
+        for column in signals.columns:
+            full_value = signals.iloc[k][column]
+            cut_value = row.get(column, np.nan)
+            if not _same_value(full_value, cut_value):
+                result["ok"] = False
+                result["issues"].append({
+                    "bar": str(index[k]), "column": str(column),
+                    "full": None if full_value != full_value else float(full_value),
+                    "truncated": None if cut_value != cut_value else float(cut_value),
+                })
+                break
+        if len(result["issues"]) >= 3:
+            break
+    return result
+
+
 def run_behavior_check(code: str) -> dict:
     """
     在合成数据上真实运行策略代码，返回 JSON-able 的行为事实。
@@ -159,6 +251,7 @@ def run_behavior_check(code: str) -> dict:
         "used_short": False,
         "max_gross_exposure": None,
         "deterministic": None,   # 两次调用是否一致（含模块级状态/非确定性=False）
+        "lookahead": None,       # 截断探针：{ok, checked, issues}；ok=False 即用到了未来数据
     }
 
     try:
@@ -199,6 +292,7 @@ def run_behavior_check(code: str) -> dict:
             result["used_short"] = bool((raw_w < 0).any().any())
             result["max_gross_exposure"] = float(raw_w.abs().sum(axis=1).max())
             result["deterministic"] = _two_call_consistent(strategy_func, data, 2)
+            result["lookahead"] = lookahead_probe(strategy_func, data, 2)
 
         else:
             df = build_synthetic_kline()
@@ -215,6 +309,7 @@ def run_behavior_check(code: str) -> dict:
             result["has_nonzero_signal"] = bool((targets != 0).any())
             result["used_short"] = any(t.get("side") == "short" for t in trades)
             result["deterministic"] = _two_call_consistent(strategy_func, df, 1)
+            result["lookahead"] = lookahead_probe(strategy_func, df, 1)
 
         result["ok"] = True
 
@@ -270,6 +365,12 @@ def format_behavior_summary(behavior: dict) -> str:
 
     if behavior["max_gross_exposure"] is not None:
         parts.append(f"最大总敞口 {behavior['max_gross_exposure']:.2f}（策略原始输出，缩放前）")
+
+    probe = behavior.get("lookahead") or {}
+    if probe.get("checked"):
+        parts.append(f"未来函数截断探针抽查 {probe['checked']} 根："
+                     + ("截断后输出与全量一致" if probe.get("ok") else
+                        f"发现 {len(probe.get('issues') or [])} 处截断后输出与全量不同（用到了之后 K 线的数据）"))
 
     return (
         "；".join(parts)

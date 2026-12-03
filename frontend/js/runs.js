@@ -7,9 +7,16 @@ import { sparkline, toast } from "./ui.js";
 import { esc, fmtReturn, fmtPct, fmtNum, fmtMult, fmtHours, pnlClass, parseTime } from "./format.js";
 import { oosVerdict, OOS_INSIGHT } from "./insights.js";
 import { t } from "./i18n.js";
+import { auditBadge } from "./audit.js";
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const COLORS = ["--c1", "--c2", "--c3", "--c4"];
+const hrefFor = (r) => r.external
+  ? "#/studio?" + new URLSearchParams({ source: r.source_id, report: r.report_id })
+  : "#/studio/" + encodeURIComponent(r.thread) + "?run=" + encodeURIComponent(r.id);
+// 留档里的特殊「本轮消息」用 @@ 标记存（问询草稿、修正版重跑），显示时翻译
+const turnLabel = (s) => (s && s.startsWith("@@") ? t(`turn.${s.slice(2)}`) : s);
+const recordLabel = (r) => r.external ? (r.source_title || t("library.report")) : "v" + r.version;
 
 function robustBadge(r) {
   if (!r.has_robustness) return '<span class="muted">—</span>';
@@ -28,6 +35,7 @@ function robustBadge(r) {
 export function renderRuns(view) {
   view.innerHTML = `<div class="page"><div class="page-inner">
     <div class="page-head"><div><h1>${t("runs.title")}</h1><p>${t("runs.sub")}</p></div><div class="grow"></div>
+      <button class="btn" data-act="audit-all" title="${esc(t("audit.allTip"))}">${icon("shield")}<span>${t("audit.all")}</span></button>
       <button class="btn btn-primary" data-act="compare">${icon("compare")}${t("runs.compare")}</button></div>
     <div class="toolbar">
       <label class="search">${icon("search")}<input class="input" type="search" placeholder="${esc(t("runs.search"))}" aria-label="${esc(t("runs.search"))}"></label>
@@ -44,10 +52,10 @@ export function renderRuns(view) {
   const cmpBtn = view.querySelector('[data-act="compare"]');
 
   const COLS = [
-    ["", null], [t("runs.col.time"), "timestamp"], [t("runs.col.strategy"), "title"], [t("runs.col.symbolTf"), null], [t("runs.col.range"), "start"],
+    ["", null], [t("runs.col.time"), "timestamp"], [t("runs.col.strategy"), "title"], [t("library.source"), null], [t("runs.col.symbolTf"), null], [t("runs.col.range"), "start"],
     [t("kpi.total"), "total_return_pct", "r"], [t("kpi.hold"), "bh_return_pct", "r"], [t("kpi.annual"), "annual_return_pct", "r"],
     [t("kpi.mdd"), "max_drawdown_pct", "r"], [t("kpi.sharpe"), "sharpe_ratio", "r"], [t("kpi.trades"), "trade_count", "r"],
-    [t("runs.col.robust"), null], [t("runs.col.curve"), null], ["", null],
+    [t("runs.col.robust"), null], [t("audit.col"), null], [t("runs.col.curve"), null], ["", null],
   ];
 
   function rows() {
@@ -76,7 +84,8 @@ export function renderRuns(view) {
         return `<tr class="clickable${st.sel.has(r.id) ? " active" : ""}" data-id="${r.id}">
           <td><input type="checkbox" data-check="${r.id}" ${st.sel.has(r.id) ? "checked" : ""} aria-label="${esc(t("runs.pick"))}"></td>
           <td class="muted">${esc(String(r.timestamp || "").slice(0, 16))}</td>
-          <td class="title-cell" title="${esc(r.turn_text || r.prompt_head)}"><b>${esc(r.title)}</b> <span class="badge">v${r.version}</span></td>
+          <td class="title-cell" title="${esc(turnLabel(r.turn_text) || r.prompt_head)}"><b>${esc(r.title)}</b>${r.external ? "" : '<span class="badge">' + esc(recordLabel(r)) + '</span>'}</td>
+          <td>${esc(r.external ? r.source_title : t("library.history"))}</td>
           <td>${esc(r.symbol)} · ${esc(r.timeframe)}</td>
           <td class="muted"><bdi dir="ltr">${esc(String(r.start || "").slice(0, 10))} → ${esc(String(r.end || "").slice(0, 10))}</bdi></td>
           <td class="r ${pnlClass(r.total_return_pct)}" title="${esc(ret.sub)}">${ret.main}</td>
@@ -86,8 +95,9 @@ export function renderRuns(view) {
           <td class="r">${fmtNum(r.sharpe_ratio, 2)}</td>
           <td class="r">${r.trade_count ?? "—"}</td>
           <td>${r.robustness_pending ? `<span class="badge">${icon("loader", "spin")}</span>` : robustBadge(r)}</td>
+          <td>${r.external ? '<span class="muted">—</span>' : auditBadge(r.audit_status, { compact: true })}</td>
           <td style="width:110px">${r.spark?.length ? sparkline(r.spark, { w: 100, h: 24, cls: "" }).replace("<svg", '<svg width="100" height="24"') : '<span class="muted">—</span>'}</td>
-          <td><a class="btn btn-ghost btn-sm" href="#/studio/${r.thread}?run=${encodeURIComponent(r.id)}" title="${esc(t("runs.openInStudio"))}">${icon("open")}</a></td>
+          <td><a class="btn btn-ghost btn-sm" href="${esc(hrefFor(r))}" title="${esc(t("runs.openInStudio"))}">${icon("open")}</a></td>
         </tr>`;
       }).join("")}</tbody>`;
   }
@@ -105,6 +115,7 @@ export function renderRuns(view) {
     if (!b || b.closest("a")) return;
     if (b.dataset.f) { st.f = b.dataset.f; view.querySelectorAll("[data-f]").forEach((x) => x.classList.toggle("on", x === b)); render(); return; }
     if (b.dataset.sort) { const k = b.dataset.sort; st.sort = { key: k, dir: st.sort.key === k ? -st.sort.dir : -1 }; render(); return; }
+    if (b.dataset.act === "audit-all") { auditAll(b); return; }
     if (b.dataset.act === "compare") {
       if (st.sel.size < 2) { toast(t("runs.pick2")); return; }
       const ids = [...st.sel];
@@ -115,103 +126,156 @@ export function renderRuns(view) {
     }
     if (b.dataset.id) {
       const r = runs.find((x) => x.id === b.dataset.id);
-      if (r) location.hash = `#/studio/${r.thread}?run=${encodeURIComponent(r.id)}`;
+      if (r) location.hash = hrefFor(r);
     }
   });
 
-  api.runs().then((res) => { runs = res.runs.slice(); render(); }).catch((e) => { table.innerHTML = `<tbody><tr><td class="empty">${esc(e.message)}</td></tr></tbody>`; });
+  // 给还没核验的 QTBS 回测逐条补做二次审核（每条要在本机重跑一次，按顺序来）
+  let auditing = false;
+  async function auditAll(button) {
+    if (auditing) return;
+    const todo = runs.filter((r) => !r.external && !r.audit_status);
+    if (!todo.length) { toast(t("audit.allDone")); return; }
+    auditing = true;
+    button.disabled = true;
+    let done = 0, failed = 0;
+    for (const r of todo) {
+      button.querySelector("span").textContent = t("audit.allProgress", { done, total: todo.length });
+      try {
+        const { audit } = await api.auditRun(r.id);
+        r.audit_status = audit.status;
+        if (audit.status === "failed") failed++;
+      } catch { /* 单条失败不影响其余 */ }
+      done++;
+      render();
+    }
+    button.querySelector("span").textContent = t("audit.all");
+    button.disabled = false;
+    auditing = false;
+    toast(t("audit.allResult", { n: done, failed }));
+  }
+
+  api.runs().then((res) => {
+    runs = res.runs.slice();
+    render();
+    return api.libraryRuns().then((library) => {
+      runs = [...runs, ...library.runs];
+      render();
+    }).catch((error) => toast(error.message));
+  }).catch((e) => { table.innerHTML = `<tbody><tr><td class="empty">${esc(e.message)}</td></tr></tbody>`; });
   return { name: "runs", destroy() {} };
 }
 
-const BAR_SEC = { m: 60, h: 3600, d: 86400, w: 7 * 86400, M: 30 * 86400 };
-const barSec = (tf) => { const m = /^(\d+)([mhdwM])$/.exec(String(tf ?? "")); return m ? +m[1] * BAR_SEC[m[2]] : 0; };
 const numOrNaN = (v) => (v == null || v === "" ? NaN : Number(v));
-const spread = (xs) => Math.max(...xs) - Math.min(...xs);
 
-/**
- * 几条记录的指标能不能直接比高低：基准（标的 + 现货/合约）、时间窗、成本口径（手续费 + 滑点）都一致才行。
- * 时间窗按起点、终点分别比，各自的差不能超过 max(1 天, 最粗的一根 K 线, 窗口长度的 0.2%)：
- * 容得下同一天先后跑到「今天」、4h / 1d 周期的终点差、九年窗口里数据晚更新一天；
- * 一年窗口起点差七天（1.9%）就不算同窗。
- * 缺字段不当作「一致」：两条都没写手续费时 NaN === NaN 的拼接会被误判为相同，这里单独标成缺失。
- * @returns {{diff:string[], missing:string[]}} 维度：symbol / range / cost
- */
+/** Highlight a relative winner only when the records share an exact measurement basis. */
 export function comparability(runs) {
   const diff = [], missing = [];
-  const syms = runs.map((r) => (r.route_symbols?.length ? r.route_symbols : [r.params?.symbol ?? r.symbol]).filter(Boolean));
-  if (syms.some((s) => !s.length)) missing.push("symbol");
-  else if (new Set(runs.map((r, i) => `${[...syms[i]].sort().join("+")}|${r.market_data || "spot"}`)).size > 1) diff.push("symbol");
-
-  const starts = runs.map((r) => parseTime(r.params?.actual_start ?? r.start));
-  const ends = runs.map((r) => parseTime(r.params?.actual_end ?? r.end));
-  if ([...starts, ...ends].some((x) => x == null)) missing.push("range");
-  else {
-    const span = Math.min(...ends.map((e, i) => e - starts[i]));
-    const tol = Math.max(86400, 0.002 * span, ...runs.map((r) => barSec(r.params?.timeframe ?? r.timeframe)));
-    if (spread(starts) > tol || spread(ends) > tol) diff.push("range");
+  function check(key, values) {
+    if (values.some((value) => value == null || value === "")) missing.push(key);
+    else if (new Set(values).size > 1) diff.push(key);
   }
-
-  const costs = runs.map((r) => [numOrNaN(r.params?.fee_rate_percent ?? r.fee_rate_percent), numOrNaN(r.params?.slippage_percent ?? r.slippage_percent)]);
-  if (costs.some((c) => !c.every(Number.isFinite))) missing.push("cost");
-  else if (new Set(costs.map((c) => c.join("|"))).size > 1) diff.push("cost");
+  check("symbol", runs.map((r) => {
+    const symbols = (r.route_symbols?.length ? r.route_symbols : [r.params?.symbol ?? r.symbol]).filter(Boolean);
+    const benchmark = r.params?.benchmark_id || (r.external ? null : "qtbs-open-hold");
+    return symbols.length && benchmark ? JSON.stringify([[...symbols].sort(), r.market_data, benchmark]) : null;
+  }));
+  check("range", runs.map((r) => {
+    const start = parseTime(r.params?.actual_start ?? r.start);
+    const end = parseTime(r.params?.actual_end ?? r.end);
+    const timeframe = r.params?.timeframe ?? r.timeframe;
+    return start != null && end != null && end >= start && timeframe
+      ? JSON.stringify([start, end, timeframe, r.params?.terminated_early === true]) : null;
+  }));
+  check("cost", runs.map((r) => {
+    const fee = numOrNaN(r.params?.fee_rate_percent ?? r.fee_rate_percent);
+    const slip = numOrNaN(r.params?.slippage_percent ?? r.slippage_percent);
+    const funding = r.params?.funding_policy ?? (r.market_data === "spot" ? "spot" : r.metrics?.funding_enabled);
+    return Number.isFinite(fee) && Number.isFinite(slip) && funding != null
+      ? JSON.stringify([fee, slip, funding]) : null;
+  }));
+  check("drawdown", runs.map((r) => r.params?.drawdown_basis));
+  check("data", runs.map((r) => {
+    const revisions = Object.entries(r.params?.price_fingerprints || {}).sort();
+    return revisions.length ? JSON.stringify(revisions) : null;
+  }));
   return { diff, missing };
 }
 
 export function renderCompare(view, ids) {
   view.innerHTML = `<div class="page"><div class="page-inner">
-    <div class="page-head"><div><a href="#/runs" class="btn btn-ghost btn-sm back-link">${t("runs.back")}</a><h1>${t("cmp.title")}</h1><p>${t("cmp.sub")}</p></div></div>
+    <div class="page-head"><div><a href="#/runs" class="btn btn-ghost btn-sm back-link">${t("runs.back")}</a><h1>${t("cmp.title")}</h1><p>${t("cmp.sub")}</p></div>
+      <div class="grow"></div><a class="btn rp-ask" href="#/studio?ask=${ids.slice(0, 4).map(encodeURIComponent).join(",")}">${icon("sparkles")}${t("inq.askCompare")}</a></div>
     <div class="cmp-head"></div>
     <div class="insight warn cmp-warn" hidden></div>
     <div class="card"><div class="cmp-chart" dir="ltr"></div></div>
     <div class="card table-card"><div style="overflow:auto"><table class="tbl" data-table></table></div></div>
   </div></div>`;
-  let chart = null;
+  let chart = null, destroyed = false;
 
   const chartBox = view.querySelector(".cmp-chart");
   chartBox.innerHTML = `<div class="empty">${icon("loader", "spin")} ${t("common.loading")}</div>`;
-  Promise.all(ids.map((id) => loadEquity(id).catch(() => null))).then((loaded) => {
+  Promise.all(ids.slice(0, 4).map((id) => loadEquity(id).catch(() => null))).then((loaded) => {
+    if (destroyed) return;
+    const unavailable = loaded.some((item) => !item);
     loaded = loaded.filter(Boolean);
     const runs = loaded.map((x) => ({ ...x.run, equity: x.equity, bh_return_pct: x.run.bh_return_pct ?? x.bh }));
     chartBox.innerHTML = "";
     const head = view.querySelector(".cmp-head");
-    head.innerHTML = runs.map((r, i) => `<span class="chip static"><span class="legend-dot" style="background:var(${COLORS[i]})"></span>${esc(r.title)} · v${r.version} · ${esc(String(r.timestamp || "").slice(0, 10))}</span>`).join("");
+    head.innerHTML = runs.map((r, i) => `<span class="chip static"><span class="legend-dot" style="background:var(${COLORS[i]})"></span>${esc(r.title)} · ${esc(recordLabel(r))}</span>`).join("");
 
     // 图表的横轴按「点」等距排列：各条记录的点密度不同会把短区间拉宽。
     // 先把所有曲线重采样到同一条等距时间网格上，横轴才是线性时间。
+    let missingCapital = false;
     const raw = runs.map((r, i) => {
-      const c = r.params?.initial_cash || r.metrics?.initial_cash || 1;
-      return { colorVar: COLORS[i], pts: (r.equity || []).filter((e) => Array.isArray(e) && e[1] > 0).map(([tm, v]) => [tm, v / c]) };
-    }).filter((s) => s.pts.length);
+      const capital = numOrNaN(r.params?.initial_cash ?? r.metrics?.initial_cash);
+      const points = (r.equity || []).filter((e) => Array.isArray(e) && isNum(e[0]) && isNum(e[1]));
+      if (!(capital > 0) || !Number.isFinite(capital)) {
+        if (points.length) missingCapital = true;
+        return null;
+      }
+      return { colorVar: COLORS[i], pts: points.map(([tm, value]) => [tm, value / capital]) };
+    }).filter((s) => s?.pts.length);
     let series = [];
     if (raw.length) {
       const lo = Math.min(...raw.map((s) => s.pts[0][0])), hi = Math.max(...raw.map((s) => s.pts[s.pts.length - 1][0]));
       const N = 900, step = Math.max(1, Math.floor((hi - lo) / N));
       series = raw.map((s) => {
-        const data = [];
         let j = 0;
         const a = s.pts[0][0], b = s.pts[s.pts.length - 1][0];
+        const data = [{ time: a, value: s.pts[0][1] }];
         for (let tm = lo; tm <= hi; tm += step) {
-          if (tm < a || tm > b) continue;
+          if (tm <= a || tm >= b) continue;
           while (j + 1 < s.pts.length && s.pts[j + 1][0] <= tm) j++;
           data.push({ time: tm, value: s.pts[j][1] });
         }
-        if (data.length && data[data.length - 1].time < b) data.push({ time: b, value: s.pts[s.pts.length - 1][1] });
+        if (data[data.length - 1].time < b) data.push({ time: b, value: s.pts[s.pts.length - 1][1] });
         return { colorVar: s.colorVar, data };
       });
     }
-    if (series.length) chart = createCompareChart(chartBox, series);
+    if (series.length) {
+      const log = !series.some((line) => line.data.some((point) => point.value <= 0));
+      chart = createCompareChart(chartBox, series, { log });
+      if (!log) view.querySelector(".page-head p").textContent = t("cmp.linearSub");
+    }
     else chartBox.innerHTML = `<div class="empty">${t("cmp.noCurve")}</div>`;
 
     // 指标行：更好的那个高亮（仅在可比时）；参数行：不同的高亮
     const cmp = runs.length > 1 ? comparability(runs) : { diff: [], missing: [] };
-    const issues = [...cmp.diff, ...cmp.missing];
-    if (issues.length) {
+    const distrusted = runs.filter((r) => r.audit?.status === "failed").map((r) => `${r.title} · ${recordLabel(r)}`);
+    const unverified = runs.length > 1 && runs.some((r) => r.external || r.audit?.status !== "passed" || r.import_issues?.length);
+    const issues = [...cmp.diff, ...cmp.missing, ...(distrusted.length || unverified ? ["audit"] : [])];
+    if (issues.length || unavailable || missingCapital) {
       const what = (ks) => ks.map((k) => t(`cmp.dim.${k}`)).join(t("cmp.sep"));
       const warn = view.querySelector(".cmp-warn");
       warn.hidden = false;
       warn.innerHTML = `${icon("alert")}<span>${[
         cmp.diff.length ? t("cmp.diff", { what: what(cmp.diff) }) : "",
         cmp.missing.length ? t("cmp.missing", { what: what(cmp.missing) }) : "",
+        distrusted.length ? t("cmp.auditFailed", { names: distrusted.join(t("cmp.sep")) }) : "",
+        unverified ? t("cmp.auditPending") : "",
+        unavailable ? t("cmp.unavailable") : "",
+        missingCapital ? t("cmp.noCapital") : "",
         t("cmp.noRank"),
       ].filter(Boolean).join(t("cmp.sentenceSep"))}</span>`;
     }
@@ -242,7 +306,7 @@ export function renderCompare(view, ids) {
     const metricRows = M.map(([key, get, fmt, better]) => {
       const vals = runs.map(get);
       const finite = vals.filter(isNum);
-      const best = issues.length || better === 0 || finite.length < 2 ? null : better > 0 ? Math.max(...finite) : Math.min(...finite);
+      const best = issues.length || unavailable || missingCapital || better === 0 || finite.length < 2 ? null : better > 0 ? Math.max(...finite) : Math.min(...finite);
       return `<tr><td class="muted">${t(key)}</td>${vals.map((v) => `<td class="r">${isNum(v) && v === best ? `<span class="best">${fmt(v)}</span>` : fmt(v)}</td>`).join("")}</tr>`;
     }).join("");
     const paramRows = P.map(([key, get]) => {
@@ -250,9 +314,9 @@ export function renderCompare(view, ids) {
       const diff = new Set(vals).size > 1;
       return `<tr><td class="muted">${t(key)}</td>${vals.map((v) => `<td class="r ${diff ? "diffcell" : ""}"><bdi dir="ltr">${esc(v)}</bdi></td>`).join("")}</tr>`;
     }).join("");
-    view.querySelector("[data-table]").innerHTML = `<thead><tr><th></th>${runs.map((r, i) => `<th class="r"><span class="legend-dot" style="background:var(${COLORS[i]})"></span> v${r.version}</th>`).join("")}</tr></thead>
+    view.querySelector("[data-table]").innerHTML = `<thead><tr><th></th>${runs.map((r, i) => `<th class="r"><span class="legend-dot" style="background:var(${COLORS[i]})"></span> ${esc(recordLabel(r))}</th>`).join("")}</tr></thead>
       <tbody>${metricRows}<tr><td colspan="${runs.length + 1}" class="muted" style="font-size:11.5px;padding-top:14px">${t("cmp.paramsNote")}</td></tr>${paramRows}</tbody>`;
   });
 
-  return { name: "compare", destroy() { chart?.destroy(); } };
+  return { name: "compare", destroy() { destroyed = true; chart?.destroy(); } };
 }

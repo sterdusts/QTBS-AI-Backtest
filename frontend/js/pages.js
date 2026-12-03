@@ -2,7 +2,8 @@
 import { api } from "./api.js";
 import { icon } from "./icons.js";
 import { toast } from "./ui.js";
-import { esc, fmtDate } from "./format.js";
+import { esc } from "./format.js";
+import { mountDataLibrary } from "./data-library.js";
 import { t, LANGS, getLang, setLang } from "./i18n.js";
 import * as theme from "./theme.js";
 
@@ -19,23 +20,23 @@ export function queueText(q) {
   return "";
 }
 
-export function renderData(view) {
+export function renderData(view, { dataset } = {}) {
   view.innerHTML = `<div class="page"><div class="page-inner">
     <div class="page-head"><div><h1>${t("data.title")}</h1><p>${t("data.sub")}</p></div><div class="grow"></div>
       <button class="btn" data-act="integrity" title="${esc(t("data.integrityTip"))}">${icon("shield")}${t("data.integrity")}</button>
       <button class="btn btn-primary" data-act="update">${icon("refresh")}${t("data.updateAll")}</button></div>
     <div class="card queue-card" data-queue></div>
-    <div class="card table-card"><div style="overflow:auto"><table class="tbl" data-table><tbody><tr><td class="empty">${icon("loader", "spin")}</td></tr></tbody></table></div></div>
+    <section class="data-library" data-library-panel></section>
   </div></div>`;
 
   const qEl = view.querySelector("[data-queue]");
-  const table = view.querySelector("[data-table]");
-  let timer = null, destroyed = false, lastSig = "";
+  const library = mountDataLibrary(view.querySelector("[data-library-panel]"), dataset);
+  let timer = null, destroyed = false, catalogSignature = "";
 
   function renderQueue(q) {
     const pct = q.total ? Math.round((q.done / q.total) * 100) : 0;
     if (!q.running && !q.recently_done && !q.errors?.length) {
-      qEl.innerHTML = `<div class="queue-row">${icon("check")}<span>${t("data.upToDate")}</span></div>`;
+      qEl.innerHTML = `<div class="queue-row">${icon("check")}<span>${t("dataLib.idle")}</span></div>`;
       return;
     }
     const list = (q.symbols || []).map(([s, m]) => {
@@ -56,31 +57,14 @@ export function renderData(view) {
       <div class="queue-list">${list}</div>${why}`;
   }
 
-  function renderTable(ds) {
-    const sig = JSON.stringify(ds);
-    if (sig === lastSig) return;
-    lastSig = sig;
-    if (!ds.length) { table.innerHTML = `<tbody><tr><td class="empty">${t("data.empty")}</td></tr></tbody>`; return; }
-    const lo = Math.min(...ds.map((d) => d.first).filter(Boolean));
-    const hi = Math.max(...ds.map((d) => d.last).filter(Boolean));
-    const span = hi - lo || 1;
-    table.innerHTML = `<thead><tr><th>${t("data.col.symbol")}</th><th>${t("data.col.market")}</th><th>${t("data.col.coverage")}</th><th>${t("data.col.from")}</th><th>${t("data.col.to")}</th><th class="r">${t("data.col.file")}</th><th>${t("data.col.holes")}</th></tr></thead>
-      <tbody>${ds.map((d) => `<tr>
-        <td><b style="font-weight:500">${esc(d.symbol)}</b></td>
-        <td><span class="badge ${d.market === "futures" ? "accent" : ""}">${t(d.market === "futures" ? "data.futures" : "data.spot")}</span></td>
-        <td><div class="cov" title="${fmtDate(d.first)} → ${fmtDate(d.last)}"><i style="left:${((d.first - lo) / span) * 100}%;width:${((d.last - d.first) / span) * 100}%"></i></div></td>
-        <td class="muted">${fmtDate(d.first)}</td><td class="muted">${fmtDate(d.last)}</td>
-        <td class="r muted">${(d.size / 1024 / 1024).toFixed(0)} MB</td>
-        <td>${d.known_holes == null ? `<span class="muted">${t("data.notChecked")}</span>` : d.known_holes ? `<span class="badge" title="${esc(t("data.holesTip"))}">${t("data.holes", { n: d.known_holes })}</span>` : `<span class="badge ok">${t("data.none")}</span>`}</td>
-      </tr>`).join("")}</tbody>`;
-  }
-
   async function poll() {
     try {
       const res = await api.dataStatus();
       if (destroyed) return;
       renderQueue(res.queue);
-      renderTable(res.datasets);
+      const signature = JSON.stringify(res.datasets);
+      if (catalogSignature && catalogSignature !== signature) library.refresh().catch(() => {});
+      catalogSignature = signature;
       timer = setTimeout(poll, res.queue.running ? 1500 : 8000);
     } catch (e) {
       if (destroyed) return;
@@ -104,7 +88,7 @@ export function renderData(view) {
   });
 
   poll();
-  return { name: "data", destroy() { destroyed = true; clearTimeout(timer); } };
+  return { name: "data", destroy() { destroyed = true; clearTimeout(timer); library.destroy(); } };
 }
 
 export function renderSettings(view) {

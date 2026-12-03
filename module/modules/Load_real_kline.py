@@ -222,6 +222,11 @@ def get_base_asset(symbol: str, quote: str = "USDT") -> str:
     return symbol
 
 
+def kline_market_type(data_dir) -> str:
+    name = os.path.basename(os.path.normpath(data_dir)).lower()
+    return "usdt_futures" if ("futures" in name or "perpetual" in name) else "spot"
+
+
 def Obtain_K(symbol: str, save_dir: str = "cryptocurrency_data/kline_data"):
     """
     拉取K线数据。
@@ -237,9 +242,10 @@ def Obtain_K(symbol: str, save_dir: str = "cryptocurrency_data/kline_data"):
 
     base_asset = get_base_asset(symbol)
 
-    data_acquisition(
+    return data_acquisition(
         stock=base_asset,
         save_dir=save_dir,
+        market_type=kline_market_type(save_dir),
     )
 
 

@@ -10,6 +10,8 @@
 纯库、不依赖 Gradio；返回结构里只放引擎原始 result + 元信息，出图/UI 留给调用方。
 """
 
+import pandas as pd
+
 from module.modules.Load_real_kline import (
     DEFAULT_FUNDING_DIR,
     normalize_symbol,
@@ -65,7 +67,7 @@ def resolve_strategy_route(strategy_code: str, ui_symbol: str):
 
 def load_for_backtest(
     strategy_code, ui_symbol, timeframe, start_str, end_str,
-    data_dir=DEFAULT_DATA_DIR, price_market=None,
+    data_dir=DEFAULT_DATA_DIR, price_market=None, *, auto_fetch=True,
 ):
     """加载一次：路由 + 按版本加载（并日期过滤到请求窗口）数据。返回 prepared
     dict 供 run_prepared 复用（数据只打数据层一次，切窗/换参不重复加载）。"""
@@ -77,7 +79,7 @@ def load_for_backtest(
     if route_version == 2:
         data = load_aligned_panel(
             route_symbols, timeframe,
-            start_date=start_str, end_date=end_str, data_dir=data_dir,
+            start_date=start_str, end_date=end_str, data_dir=data_dir, auto_fetch=auto_fetch,
         )
         return {
             "route_version": 2, "route_symbols": route_symbols,
@@ -88,7 +90,7 @@ def load_for_backtest(
         }
 
     symbol = route_symbols[0]
-    df = load_symbol_kline(symbol, timeframe, data_dir=data_dir, required_end=end_str)
+    df = load_symbol_kline(symbol, timeframe, data_dir=data_dir, required_end=end_str, auto_fetch=auto_fetch)
     df = filter_df_by_date(df, start_str, end_str)
     return {
         "route_version": 1, "route_symbols": route_symbols,
@@ -96,6 +98,21 @@ def load_for_backtest(
         "data": None, "df": df, "display_symbol": symbol,
         "price_market": price_market,
     }
+
+
+def clip_input_window(prepared, start, end):
+    """Slice prepared bars to an inclusive UTC timestamp interval."""
+    lo, hi = (pd.to_datetime(value, utc=True).tz_localize(None) for value in (start, end))
+
+    def cut(frame):
+        index = frame.index
+        if index.tz is not None:
+            return frame[(index >= lo.tz_localize("UTC")) & (index <= hi.tz_localize("UTC"))]
+        return frame[(index >= lo) & (index <= hi)]
+
+    if prepared["route_version"] == 2:
+        return {**prepared, "data": {symbol: cut(frame) for symbol, frame in prepared["data"].items()}}
+    return {**prepared, "df": cut(prepared["df"])}
 
 
 def run_prepared(
@@ -137,7 +154,7 @@ def run_prepared(
     price_market = prepared.get("price_market", "spot")
     funding_map = (
         build_funding_rates(route_symbols, data_index, funding_dir=funding_dir)
-        if price_market == "perpetual"
+        if price_market == "perpetual" and prepared.get("funding_policy") != "none"
         else None
     )
     engine_kwargs = dict(engine_params, strategy_func=strategy_func)
@@ -151,6 +168,8 @@ def run_prepared(
         result = CodeBacktestCore(**engine_kwargs).run(
             df, funding_rates=v1_funding, params=strategy_params)
 
+    equity_curve = result.get("equity_curve") or []
+    result_count = len(equity_curve)
     result["metrics"]["price_market"] = price_market
     result["metrics"]["funding_enabled"] = funding_map is not None
 
@@ -163,7 +182,11 @@ def run_prepared(
         "kline_count": kline_count,
         "actual_start": str(data_index[0]),
         "actual_end": str(data_index[-1]),
+        "equity_end": equity_curve[-1]["time"] if equity_curve else None,
+        "equity_count": result_count,
+        "terminated_early": result_count < kline_count,
         "price_market": price_market,
+        "funding_map": funding_map,   # 实际计入的逐根资金费率（二次审核的独立重算要用同一份）
     }
 
 

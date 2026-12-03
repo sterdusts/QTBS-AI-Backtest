@@ -103,7 +103,8 @@ def test_f2_take_profit_bar_keeps_intrabar_drawdown():
     # 进场根先跌到 low=80(-20%)，再涨到 high=130 命中 TP；盘中回撤必须计入
     df = make_df([100, 100, 100, 100, 100], [100, 120, 100, 100, 100],
                  [100, 130, 100, 100, 100], [100, 80, 100, 100, 100])
-    r = CodeBacktestCore(_v1_strat([1, 1, 1, 1, 1], take=[np.nan, 130, np.nan, np.nan, np.nan]),
+    # 契约 v2.3：第 0 行声明的止盈从 bar1（进场根）起生效
+    r = CodeBacktestCore(_v1_strat([1, 1, 1, 1, 1], take=[130, np.nan, np.nan, np.nan, np.nan]),
                          initial_cash=1000.0, leverage=1, position_size=1.0,
                          maintenance_margin_rate=0.0).run(df)
     bar1 = r["equity_curve"][1]
@@ -122,8 +123,8 @@ def test_f9_v1_gap_open_through_tp_is_take_profit():
     df = make_df([100, 100, 110, 100], [100, 100, 111, 100],
                  [100, 100, 112, 100], [100, 100, 92, 100])
     r = CodeBacktestCore(_v1_strat([1, 1, 1, 1],
-                                   stop=[np.nan, np.nan, 95, np.nan],
-                                   take=[np.nan, np.nan, 105, np.nan]),
+                                   stop=[np.nan, 95, np.nan, np.nan],
+                                   take=[np.nan, 105, np.nan, np.nan]),
                          initial_cash=1000.0, leverage=1, position_size=1.0,
                          maintenance_margin_rate=0.0).run(df)
     t = next(t for t in r["trades"] if t.get("exit_reason") in ("stop_loss", "take_profit"))
@@ -188,7 +189,7 @@ def test_v1_stop_reentry_occurs_at_next_open():
     result = CodeBacktestCore(
         _v1_strat(
             [1, 1, 1, 1, 1],
-            stop=[np.nan, np.nan, 95, np.nan, np.nan],
+            stop=[np.nan, 95, np.nan, np.nan, np.nan],
         ),
         initial_cash=1000.0,
         enable_liquidation=False,
