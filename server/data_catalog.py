@@ -1,4 +1,5 @@
 """Local data catalog: shared references, content-addressed files and exact time coverage."""
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 import hashlib
@@ -9,6 +10,7 @@ import re
 import sqlite3
 import tempfile
 import time
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -34,6 +36,8 @@ class DatasetKey:
 
     @classmethod
     def from_obj(cls, obj):
+        if not isinstance(obj, dict):
+            raise ValueError("数据请求需要是对象。")
         fields = [obj.get(k) for k in ("venue", "market", "symbol", "kind", "interval")]
         fields.append(obj.get("variant", "exchange"))
         if not all(isinstance(v, str) and 0 < len(v.strip()) <= 120 for v in fields):
@@ -69,7 +73,7 @@ def request_range(start, end):
                 when = pd.to_datetime(int(value), unit="ms", utc=True)
             if pd.isna(when):
                 raise ValueError
-            return int(when.timestamp() * 1000)
+            return int((when - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(milliseconds=1))
         except (TypeError, ValueError, OverflowError) as error:
             raise ValueError("时间用 UTC ISO 8601 或 Unix 毫秒。") from error
     start_ms, end_ms = parse(start), parse(end)
@@ -213,18 +217,72 @@ class DataCatalog:
         self.objects = self.root / "objects"
         self.database = self.root / "catalog.sqlite3"
 
+    @contextmanager
     def _connect(self):
         self.root.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(self.database, timeout=30)
-        db.execute("""CREATE TABLE IF NOT EXISTS datasets (
-            id TEXT PRIMARY KEY, key TEXT NOT NULL, digest TEXT NOT NULL, manifest TEXT NOT NULL,
-            UNIQUE (key, digest)
-        )""")
-        db.execute("""CREATE TABLE IF NOT EXISTS empty_probes (
-            key TEXT NOT NULL, first_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, expires REAL NOT NULL,
-            PRIMARY KEY(key, first_ms, end_ms)
-        )""")
-        return db
+        with closing(sqlite3.connect(self.database, timeout=30)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS datasets (
+                id TEXT PRIMARY KEY, key TEXT NOT NULL, digest TEXT NOT NULL, manifest TEXT NOT NULL,
+                UNIQUE (key, digest)
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS empty_probes (
+                key TEXT NOT NULL, first_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, expires REAL NOT NULL,
+                PRIMARY KEY(key, first_ms, end_ms)
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS download_claims (
+                id TEXT PRIMARY KEY, key TEXT NOT NULL, owner TEXT NOT NULL, ranges TEXT NOT NULL, expires REAL NOT NULL
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS download_claims_key ON download_claims(key, expires)")
+            yield db
+
+    @staticmethod
+    def _claims(db, key, windows, now):
+        claims = []
+        for identifier, owner, ranges, expires in db.execute(
+            "SELECT id, owner, ranges, expires FROM download_claims WHERE key=? AND expires>? ORDER BY rowid",
+            (key.token, now),
+        ):
+            overlaps = merge_ranges(intersect(windows, json.loads(ranges)))
+            if overlaps:
+                claims.append({"id": identifier, "owner": owner, "ranges": overlaps, "expires_ms": int(expires * 1000)})
+        return claims
+
+    def active_claims(self, key, windows):
+        if not windows or not self.database.is_file():
+            return []
+        with self._connect() as db:
+            return self._claims(db, key, windows, time.time())
+
+    def reserve_download(self, key, windows, owner, ttl_seconds):
+        windows = merge_ranges(windows)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            db.execute("DELETE FROM download_claims WHERE expires<=?", (now,))
+            claims = self._claims(db, key, windows, now)
+            available = subtract_ranges(windows, [part for claim in claims for part in claim["ranges"]])
+            grant = None
+            if available:
+                identifier = uuid4().hex
+                expires = now + ttl_seconds
+                db.execute("INSERT INTO download_claims VALUES (?, ?, ?, ?, ?)",
+                           (identifier, key.token, owner, json.dumps(available), expires))
+                grant = {"id": identifier, "owner": owner, "ranges": available, "expires_ms": int(expires * 1000)}
+        return grant, claims
+
+    def release_download(self, claim_id):
+        with self._connect() as db:
+            return bool(db.execute("DELETE FROM download_claims WHERE id=?", (claim_id,)).rowcount)
+
+    def renew_download(self, claim_id, ttl_seconds):
+        now = time.time()
+        expires = now + ttl_seconds
+        with self._connect() as db:
+            result = db.execute("UPDATE download_claims SET expires=? WHERE id=? AND expires>?",
+                                (expires, claim_id, now))
+            if not result.rowcount:
+                raise KeyError(claim_id)
+        return {"id": claim_id, "expires_ms": int(expires * 1000)}
 
     def recently_empty(self, key):
         if not self.database.is_file():
@@ -357,6 +415,8 @@ class DataCatalog:
                 previous = db.execute("SELECT manifest FROM datasets WHERE id=?", (item["id"],)).fetchone()
                 if previous:
                     old = self._state(json.loads(previous[0]))
+                    if any(item[key] != old.get(key) for key in ("format", "timestamp", "columns", "regular")):
+                        raise ValueError("同一数据内容已登记不同的列映射或时间口径，请用不同的 variant。")
                     if old["state"] == "ready" and (storage == old["storage"] or old["storage"] == "managed"):
                         return {**old, "reused": True}
                 db.execute("INSERT OR REPLACE INTO datasets VALUES (?, ?, ?, ?)",
@@ -457,17 +517,27 @@ class DataCatalog:
             raise ValueError("目录内没有可识别的研究规范化数据。")
         return {"datasets": results, "errors": errors}
 
-    def resolve(self, key, start, end, *, dataset_ids=None):
+    def resolve_many(self, requests, *, prefer_immutable=False):
+        inventory = self.datasets()
+        return [self.resolve(key, start, end, inventory=inventory, prefer_immutable=prefer_immutable)
+                for key, start, end in requests]
+
+    def resolve(self, key, start, end, *, dataset_ids=None, inventory=None, prefer_immutable=False):
         step = interval_ms(key.interval)
         match = asdict(key)
         selected, plan = [], []
         needed = [(_ceil(start, step), _ceil(end, step))] if step else [(start, end)]
         needed = [(a, b) for a, b in needed if a < b]
-        inventory = self.datasets()
+        if inventory is None:
+            inventory = self.datasets()
         if dataset_ids is not None:
             inventory = [item for item in inventory if item["id"] in dataset_ids]
-        candidates = sorted(inventory, key=lambda item: (item["key"]["interval"] != key.interval, item["storage"] != "native"))
-        for item in candidates:
+        candidates = sorted(inventory, key=lambda item: (
+            item["key"]["interval"] != key.interval,
+            item.get("mutable", True) if prefer_immutable else item["storage"] != "native",
+        ))
+        for source in candidates:
+            item = dict(source)
             candidate = item["key"]
             same = candidate == match
             finer = (not same and key.kind == "kline" and step and

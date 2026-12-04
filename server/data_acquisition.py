@@ -23,6 +23,8 @@ class Pull:
     pending: list = field(default_factory=list)
     reserved: list = field(default_factory=list)
     requested: list = field(default_factory=list)
+    queries: list = field(default_factory=list)
+    waiting_on_claims: list = field(default_factory=list)
     attempted: list = field(default_factory=list)
     deferred: list = field(default_factory=list)
     retry_empty: bool = False
@@ -34,7 +36,7 @@ class Pull:
         return {
             "id": self.id, "status": self.status, "key": self.key.__dict__,
             "requested": list(self.requested), "attempted": list(self.attempted), "errors": list(self.errors),
-            "recently_empty": list(self.deferred),
+            "recently_empty": list(self.deferred), "waiting_on_claims": list(self.waiting_on_claims),
             "result": list(self.result),
         }
 
@@ -67,6 +69,8 @@ class DataAcquisition:
         with self._lock:
             job = self._active.get(native_key)
             if job:
+                if (key, start, end) not in job.queries:
+                    job.queries.append((key, start, end))
                 if (start, end) not in job.requested:
                     job.requested.append((start, end))
                 uncovered = subtract_ranges(windows, job.reserved)
@@ -77,7 +81,7 @@ class DataAcquisition:
                 job.retry_empty = job.retry_empty or retry_empty
                 return {"status": "joined", "job": job.snapshot(), "resolution": resolution}
             job = Pull(uuid4().hex, native_key, folder, pending=windows, reserved=list(windows),
-                       requested=[(start, end)], retry_empty=retry_empty)
+                       requested=[(start, end)], queries=[(key, start, end)], retry_empty=retry_empty)
             self._jobs[job.id] = job
             self._active[native_key] = job
             if len(self._jobs) > 256:
@@ -90,15 +94,20 @@ class DataAcquisition:
             while True:
                 with self._lock:
                     job.status = "running"
-                    if not job.pending:
-                        job.status = "failed" if job.errors else "complete" if all(
-                            result["status"] == "complete" for result in job.result
-                        ) else "partial"
-                        self._active.pop(job.key, None)
-                        return "；".join(error["message"] for error in job.errors)
                     windows = merge_ranges(job.pending)
                     job.pending.clear()
+                    queries = list(job.queries)
                     retry_empty = job.retry_empty
+                if not windows:
+                    validated = self.catalog.resolve_many(queries)
+                    with self._lock:
+                        if job.pending or job.queries != queries:
+                            continue
+                        job.result = validated
+                        job.status = ("complete" if all(r["status"] == "complete" for r in validated)
+                                      else "failed" if job.errors else "partial")
+                        self._active.pop(job.key, None)
+                        return "；".join(error["message"] for error in job.errors) if job.status == "failed" else ""
                 closed_end = int(self.clock() * 1000) // MINUTE * MINUTE
                 missing = merge_ranges(
                     (a, min(b, closed_end))
@@ -109,21 +118,33 @@ class DataAcquisition:
                 with self._lock:
                     needed = subtract_ranges(missing, job.attempted + empty)
                     job.deferred = merge_ranges(job.deferred + subtract_ranges(missing, needed + job.attempted))
-                for start, end in needed:
-                    with self._lock:
-                        job.attempted.append((start, end))
-                    try:
-                        downloaded = self.downloader(job.key.symbol, start, end, job.folder)
-                        if downloaded is None:
-                            raise OSError("上游未返回可确认的结果。")
-                        if downloaded == 0:
-                            self.catalog.mark_empty(job.key, start, end)
-                    except Exception as error:
-                        with self._lock:
-                            job.errors.append({"start_ms": start, "end_ms": end, "message": str(error)})
-                validated = [self.catalog.resolve(job.key, *window) for window in windows]
+                if not needed:
+                    continue
+                grant, blocked = self.catalog.reserve_download(job.key, needed, "QTBS", 24 * 3600)
                 with self._lock:
-                    job.result.extend(validated)
+                    job.waiting_on_claims.extend(blocked)
+                if grant is None:
+                    continue
+                try:
+                    # A collector may have registered these ranges immediately before releasing its claim.
+                    remaining = merge_ranges(
+                        (a, b) for start, end in grant["ranges"]
+                        for a, b in self.catalog.resolve(job.key, start, end)["missing"]
+                    )
+                    for start, end in remaining:
+                        with self._lock:
+                            job.attempted.append((start, end))
+                        try:
+                            downloaded = self.downloader(job.key.symbol, start, end, job.folder)
+                            if downloaded is None:
+                                raise OSError("上游未返回可确认的结果。")
+                            if downloaded == 0:
+                                self.catalog.mark_empty(job.key, start, end)
+                        except Exception as error:
+                            with self._lock:
+                                job.errors.append({"start_ms": start, "end_ms": end, "message": str(error)})
+                finally:
+                    self.catalog.release_download(grant["id"])
         except Exception as error:
             with self._lock:
                 job.status = "failed"

@@ -135,11 +135,14 @@ def _two_call_consistent(strategy_func, synthetic, version) -> bool:
         return bool(w1.equals(w2))
     out1 = call_strategy(strategy_func, synthetic.copy(deep=False), None)
     out2 = call_strategy(strategy_func, synthetic.copy(deep=False), None)
-    return bool(out1["target_position"].equals(out2["target_position"]))
+    # 目标仓位、触发价、开仓仓位系数都会进引擎，任何一列两次不同都会让稳健性结论漂移
+    cols = [c for c in _SIGNAL_COLUMNS if c in out1.columns]
+    return bool(list(out1.columns.intersection(_SIGNAL_COLUMNS)) == list(out2.columns.intersection(_SIGNAL_COLUMNS))
+                and out1[cols].equals(out2[cols]))
 
 
 LOOKAHEAD_SAMPLES = 16
-_SIGNAL_COLUMNS = ("target_position", "stop_loss_price", "take_profit_price")
+_SIGNAL_COLUMNS = ("target_position", "stop_loss_price", "take_profit_price", "position_scale")
 
 
 def _same_value(a, b) -> bool:

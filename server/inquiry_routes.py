@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, Body, HTTPException, Request
 
-from module.AI.deepseek_inquiry import INQUIRY_MODEL
+from module.modules.app_settings import model_for
 from server.i18n import msg
 from server.inquiry import InquiryError, InquiryService
 from server.jobs import JobError
@@ -30,7 +30,7 @@ def inquiry_router(service: InquiryService):
 
     @router.get("")
     def list_sessions(request: Request, ref: str | None = None):
-        return {"sessions": call(request, service.store.list, ref_key=ref or None), "model": INQUIRY_MODEL}
+        return {"sessions": call(request, service.store.list, ref_key=ref or None), "model": model_for("inquiry")}
 
     @router.post("")
     def create(request: Request, body: dict = Body(default={})):

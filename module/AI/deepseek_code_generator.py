@@ -6,7 +6,7 @@
 import ast
 import re
 
-from module.AI.api_config import make_client
+from module.AI.api_config import make_client, model_for
 from module.Strategy.strategy_loader import (
     parse_strategy_metadata,
     validate_strategy_code,
@@ -211,11 +211,16 @@ CONTRACT_VERSION = 2   （多标的目标权重）
 
 契约选择规则：
 
-1. 默认使用契约 v1：用户策略只涉及一个交易标的、只有 满仓做多/空仓/满仓做空 三种状态。
+1. 默认使用契约 v1：用户策略只涉及一个交易标的，持仓状态是 做多/空仓/做空；
+   每笔开仓时按规则定好仓位大小、持仓期间数量不变（按波动率定仓位、空单减半、固定半仓等）
+   也用 v1，仓位大小写进 position_scale 列（见 v1 规则 3）。
 2. 只有当用户策略明确涉及以下情形时才使用契约 v2：
    - 多个交易标的（例如 BTC/ETH 对冲、配对交易、轮动、组合、多因子选币）
-   - 动态仓位 / 半仓 / 分批建仓 / 分批减仓（仓位需要按比例连续调整）
+   - 持仓期间要按比例**连续调整**仓位（分批建仓 / 分批减仓 / 持续再平衡到目标权重）
 3. 不要因为"可以做得更复杂"而升级契约：用户没要求的能力不要使用。
+4. 描述里的每一条仓位规则都必须落实在代码里（v1 用 position_scale，v2 用权重），
+   **不能写一句「交给引擎 / 资金管理处理」就把它略过**——引擎只会照代码输出执行。
+   杠杆倍数（如「1.5 倍杠杆」）例外：它由运行配置执行，代码里不要乘杠杆。
 
 通用规则（两种契约都必须遵守）：
 
@@ -271,6 +276,20 @@ def generate_signals(df: pd.DataFrame) -> pd.DataFrame:
      **不要再 shift**）；target_position 为 0 的行填 NaN；仓位翻转的那一行写**新仓位**的止损价；
      移动止损（trailing）每行重报即可。触发后按触发价成交（跳空按开盘价、不加滑点）。
      **绝对不能**用之后 K 线的数据（`shift(-1)`、全样本均值/标准差、未来高低点等）。
+     **止损后引擎只平仓、不改你的目标**：第 i 根被止损后，若第 i 行 target_position 仍非零，引擎会在
+     下一根开盘**重新开仓**。所以用户要求「止损后冷却 / 暂停开仓 / 等新信号再入场」时，策略必须自己识别
+     止损已触发：第 i 根 low ≤ **第 i-1 行**写下的多单止损价（空单：high ≥ 第 i-1 行的止损价）就视为在
+     第 i 根被止损——必须对照第 i-1 行的价，因为引擎在第 i 根检查的就是它——从第 i 行起
+     target_position 置 0、清掉持仓状态并开始冷却。不这样做，策略内部仍以为在持仓，会反复「止损 → 重开 →
+     再止损」。
+   - 用户规定了**每笔开仓的仓位大小**（按波动率定仓位、按信号强弱定仓位、空单仓位减半、
+     固定半仓等）、且持仓期间数量不变时：新增 `position_scale` 列，取值 (0, 1]，
+     表示这笔开仓用「运行配置仓位比例」的多少（1 = 满额，0.5 = 一半）。
+     **时序**：和 target_position 同一个时钟——第 i 行的值只在第 i+1 根开盘**开仓那一刻**生效，
+     持仓期间这一列怎么变都不影响已开的仓位（引擎不做部分加减仓）；所以按第 i 根收盘时的数据
+     算出系数写在第 i 行即可，开仓前的指标预热期（NaN）不要开仓。没有仓位的行填 NaN（= 1）。
+     值不能是 0、负数或大于 1；杠杆倍数不要乘进来（由运行配置执行）。
+     用户没说仓位大小就不要加这一列。
 4. 信号没有变化时，target_position 延续上一根 K 线的状态。
 5. 最后必须处理 NaN，并确保 target_position 中只包含 -1、0、1。
 6. 如果用户明确点名了交易标的（例如"做多ETH"），额外声明 SYMBOLS = ["ETHUSDT"]；
@@ -447,7 +466,7 @@ def generate_strategy_code_with_deepseek(
     )
 
     response = client.chat.completions.create(
-        model="deepseek-v4-flash",
+        model=model_for("generate"),   # 设置页可改
         messages=[
             {
                 "role": "system",

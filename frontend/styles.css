@@ -207,6 +207,14 @@ pre, code { font-family: var(--mono); }
 }
 .popover h4 { margin: 0; font-size: 13px; font-weight: 600; }
 .popover .pop-actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* 资金与仓位：名义倍数提示；小数杠杆的等价整数组合（文字较长，限宽换行） */
+.popover .pop-hint { font-size: 12px; color: var(--text-2); }
+.popover .pop-hint:empty { display: none; }
+.popover .lev-split { max-width: 360px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 9px 11px; border-radius: 8px;
+  background: var(--accent-weak); font-size: 12px; line-height: 1.55; }
+.popover .lev-split[hidden] { display: none; }
+.ai-card .interp-note { display: flex; gap: 7px; align-items: flex-start; font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
+.ai-card .interp-note .ico { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--accent); }
 
 .toasts { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 80; pointer-events: none; }
 .toast {
@@ -327,6 +335,8 @@ pre, code { font-family: var(--mono); }
 .suggests { display: flex; gap: 6px; flex-wrap: wrap; padding-inline-start: 24px; }
 .suggests .chip { background: transparent; color: var(--text-2); }
 .suggests .chip:hover { background: var(--surface); color: var(--text); }
+.suggests .chip.go { color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.suggests .chip.go .ico { width: 12px; height: 12px; }
 
 .templates { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
 .tpl { text-align: start; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
@@ -347,6 +357,8 @@ pre, code { font-family: var(--mono); }
 /* 回测设置做成输入框底部的一排轻量标签，和发送按钮同一行 */
 .composer-chips { flex: 1; min-width: 0; display: flex; gap: 4px; flex-wrap: wrap; }
 .composer-chips .chip { height: 24px; padding: 0 8px; font-size: 11.5px; background: transparent; border-color: var(--border); color: var(--text-2); }
+/* 改过还没跑过的配置：和上一版不同，下一次回测会用它 */
+.composer-chips .chip.changed { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--accent-weak); color: var(--accent-text); }
 .composer-chips .chip:hover { background: var(--hover); color: var(--text); }
 .composer textarea {
   border: 0; outline: 0; resize: none; background: transparent; color: var(--text); font: inherit; font-size: 14px;
@@ -375,11 +387,16 @@ pre, code { font-family: var(--mono); }
 }
 .range-banner button { margin-inline-start: auto; }
 /* 指标：和中栏结果卡同样的浅底小方块（底色取 --surface-2 的一半），可点的格悬停时加深 */
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; margin: 0 16px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(86px, 1fr)); gap: 8px; margin: 0 16px; container-type: inline-size; }
 .kpi { padding: 7px 10px; min-width: 0; border-radius: 8px; background: color-mix(in srgb, var(--surface-2) 55%, var(--surface)); }
 .kpi .k { font-size: 11.5px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kpi .v { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.3; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kpi .s { font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+/* 报告栏较窄（七格挤在一行）时数字缩小一号，免得 +480.0% 被截成 +480…（要写在上面几条之后才盖得住） */
+@container (max-width: 760px) {
+  .kpi { padding: 6px 8px; }
+  .kpi .v { font-size: 16px; }
+}
 
 /* 提示行：核验提醒 + 判读，小字一行；颜色只在图标上，文字保持中性 */
 /* 始终一行：放不下时长句（核验提醒）先收成省略号，整句在悬停提示和「查看核验」里 */
@@ -426,6 +443,13 @@ pre, code { font-family: var(--mono); }
 .pane-label .eq-ratio b { font-weight: 600; }
 .pane-label .eq-ratio b.up { color: var(--up); }
 .pane-label .eq-ratio b.down { color: var(--down); }
+/* 两条线各自的累计收益率，紧跟在名字后面，随十字光标变化 */
+.pane-label .eq-ret, .pane-label .bench-ret { font-weight: 600; font-variant-numeric: tabular-nums; margin-inline-start: 6px; }
+.pane-label .eq-ret:empty, .pane-label .bench-ret:empty { display: none; }
+.pane-label .eq-ret .up, .pane-label .bench-ret .up { color: var(--up); }
+.pane-label .eq-ret .down, .pane-label .bench-ret .down { color: var(--down); }
+.pane-label .bench-ret { font-weight: 500; opacity: .85; }
+.pane-label .bench-name .bench-ret { margin-inline-start: 0; flex: none; }
 .sel-layer { position: absolute; inset: 0 60px 28px 0; z-index: 4; pointer-events: none; }
 .sel-layer.active { pointer-events: auto; cursor: crosshair; }
 .sel-band { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--accent) 7%, transparent); border-left: 1px solid var(--accent); border-right: 1px solid var(--accent); pointer-events: none; }
@@ -533,6 +557,17 @@ code { font-size: 12px; background: var(--surface-3); padding: 1px 5px; border-r
 .set-row:last-child { border-bottom: 0; }
 .set-row h3 { margin: 0; font-size: 14px; font-weight: 500; }
 .set-row p { margin: 2px 0 0; font-size: 12.5px; color: var(--text-2); }
+/* 设置页可修改的两项：行右侧是当前值 + 「修改」，表单展开在行下面 */
+.set-side { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
+.set-side .chip { max-width: 380px; overflow: hidden; text-overflow: ellipsis; }
+.set-form { padding: 4px 20px 16px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--surface-2) 45%, var(--surface)); }
+.set-form[hidden] { display: none; }
+.set-note { margin: 10px 0 12px; font-size: 12.5px; color: var(--text-2); line-height: 1.55; }
+.set-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 14px; }
+.set-grid .field .input { width: 100%; }
+.set-grid .field.span2 { grid-column: 1 / -1; }
+.set-grid .field small { font-size: 11.5px; color: var(--text-3); }
+.set-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .swatch { display: inline-flex; gap: 3px; vertical-align: middle; margin-left: 6px; }
 .swatch i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
 
@@ -1026,6 +1061,35 @@ code { font-size: 12px; background: var(--surface-3); padding: 1px 5px; border-r
   .chat > .col-resizer, .studio.has-report:not(.focus) > .chat > .col-resizer { display: none; }
   .studio.lib-collapsed.has-report:not(.focus), .studio.lib-collapsed.has-report.chat-sized:not(.focus) { grid-template-columns: minmax(0, 1fr); }
 }
+/* 对话栏 / 图表栏折叠成 40px 的窄条（只在打开报告、宽屏、非专注模式时）；窄条上是展开按钮和竖排标题。
+   选择器前面重复 .studio 是为了压过上面 lib-collapsed / chat-sized 组合的列宽规则 */
+.col-rail {
+  display: none; flex-direction: column; align-items: center; gap: 10px; min-width: 0; padding: 12px 0;
+  border: 0; background: var(--surface); color: var(--text-2); font: inherit; font-size: 12.5px; cursor: pointer;
+}
+.col-rail:hover { background: var(--hover); color: var(--text); }
+.col-rail:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.col-rail .ico { flex: none; width: 16px; height: 16px; }
+.col-rail span { writing-mode: vertical-rl; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-height: calc(100% - 40px); letter-spacing: 0.04em; }
+.rail-chat { border-inline-end: 1px solid var(--border); background: var(--bg); }
+.rail-report { border-inline-start: 1px solid var(--border); }
+.chat-collapse { flex: none; }
+.chat-bar-tools[hidden] + .chat-collapse { margin-inline-start: auto; }
+.studio:not(.has-report) .chat-collapse, .studio.focus .chat-collapse, .studio.focus .rp-collapse { display: none; }
+@media (min-width: 1181px) {
+  .studio.studio.has-report.chat-collapsed:not(.focus) > .chat,
+  .studio.studio.has-report.report-collapsed:not(.focus) > .report { display: none; }
+  .studio.studio.has-report.chat-collapsed:not(.focus) > .rail-chat,
+  .studio.studio.has-report.report-collapsed:not(.focus) > .rail-report { display: flex; }
+  .studio.studio.has-report.chat-collapsed:not(.focus) { grid-template-columns: var(--side-w) 40px minmax(0, 1fr); }
+  .studio.studio.has-report.chat-collapsed.lib-collapsed:not(.focus) { grid-template-columns: 40px minmax(0, 1fr); }
+  .studio.studio.has-report.report-collapsed:not(.focus) { grid-template-columns: var(--side-w) minmax(0, 1fr) 40px; }
+  .studio.studio.has-report.report-collapsed.lib-collapsed:not(.focus) { grid-template-columns: minmax(0, 1fr) 40px; }
+  /* 图表栏折叠后中栏占满，中栏右缘的调宽手柄没有意义 */
+  .studio.has-report.report-collapsed > .chat > .col-resizer { display: none; }
+}
+@media (max-width: 1180px) { .chat-collapse, .rp-collapse { display: none; } }
+
 /* 手机：策略库是抽屉，不需要调宽和收起 */
 @media (max-width: 760px) {
   .col-resizer, .library-collapse, .studio.lib-collapsed .library-expand { display: none; }
@@ -1120,3 +1184,93 @@ button.audit-badge:hover { filter: brightness(0.96); box-shadow: 0 0 0 1px curre
 .audit-check span { font-size: 12px; color: var(--text-2); line-height: 1.5; overflow-wrap: anywhere; }
 .audit-check.s-failed b { color: var(--red); }
 .audit-pop-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+
+.portfolio-scroll { overflow-x: auto; }
+
+/* ========================= 组合页：持仓构成 / 标的关系 / 因子 ========================= */
+/* 卡片两列（宽时并排），因子占满一行；颜色跟主图同一标的一致（--c1..--c4） */
+.pf { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 12px; align-items: start; }
+.pf-card { min-width: 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.pf-factors { grid-column: 1 / -1; }
+.pf-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-height: 28px; }
+.pf-head h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.pf-when { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); }
+.pf-when .input { height: 28px; font-size: 12px; padding: 0 6px; font-variant-numeric: tabular-nums; }
+.pf-sub { margin: 4px 0 8px; font-size: 11.5px; line-height: 1.55; color: var(--text-3); }
+.pf .tbl th, .pf .tbl td { padding: 6px 8px; }
+.pf .tbl th[scope="row"] { text-align: start; font-weight: 500; color: var(--text); }
+.pf .tbl tfoot th, .pf .tbl tfoot td { border-bottom: 0; background: color-mix(in srgb, var(--surface-2) 55%, var(--surface)); font-weight: 500; }
+.pf-sym { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.pf .legend-dot { flex: none; width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+/* 仓位条：只有多头时从左往右；有空头时以中线为 0，多头向右、空头向左 */
+.pf-bar-cell { width: 42%; min-width: 90px; }
+.pf-bar { position: relative; height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--surface-2) 70%, var(--surface)); }
+.pf-bar i { position: absolute; top: 0; bottom: 0; border-radius: 4px; opacity: 0.85; }
+.pf-bar.div::after { content: ""; position: absolute; left: 50%; top: -3px; bottom: -3px; border-left: 1px solid var(--border-strong); }
+[dir="rtl"] .pf-bar { transform: scaleX(-1); }
+
+/* 相关热力图：下三角；正相关强调蓝、负相关橙，深浅 = |r| */
+.pf-matrix-wrap { min-width: 0; overflow-x: auto; }
+.pf-matrix { border-collapse: separate; border-spacing: 3px; font-size: 12px; }
+.pf-matrix th { font-weight: 500; color: var(--text-2); white-space: nowrap; padding: 2px 4px; text-align: center; }
+.pf-matrix th[scope="row"] { text-align: end; }
+.pf-matrix th .legend-dot { margin-inline-end: 4px; vertical-align: 0; }
+.pf-cell { padding: 0; }
+.pf-cell.void { background: transparent; }
+.pf-cell.empty { text-align: center; color: var(--text-3); width: 64px; height: 44px; }
+.pf-corr {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; width: 64px; height: 44px; padding: 0;
+  border: 1px solid transparent; border-radius: 8px; font: inherit; color: var(--text); cursor: pointer;
+  background: color-mix(in srgb, var(--accent) var(--w), var(--surface));
+}
+.pf-corr.neg { background: color-mix(in srgb, var(--c2) var(--w), var(--surface)); }
+.pf-corr b { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.pf-corr small { font-size: 10.5px; color: var(--text-2); }
+.pf-corr:hover { border-color: var(--border-strong); }
+.pf-corr[aria-pressed="true"] { border-color: var(--text); box-shadow: 0 0 0 1px var(--text) inset; }
+.pf-corr:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pf-scale { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 11px; color: var(--text-3); }
+.pf-scale i { flex: 1; max-width: 120px; height: 6px; border-radius: 3px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--c2) 62%, var(--surface)), var(--surface-2), color-mix(in srgb, var(--accent) 62%, var(--surface))); }
+[dir="rtl"] .pf-scale i { transform: scaleX(-1); }
+
+/* 选中一对：价比 + 滚动相关，单独一张占满整行的卡片，时间序列有足够宽度 */
+.pf-pair { min-width: 0; grid-column: 1 / -1; }
+.pf-pair-head { display: flex; align-items: baseline; gap: 4px 12px; flex-wrap: wrap; font-size: 12.5px; }
+.pf-pair-head b { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
+.pf-pair-head .legend-dot { margin-inline-end: 2px; }
+.pf-pair-stats { display: inline-flex; flex-wrap: wrap; gap: 2px 12px; font-size: 11.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.pf-pair-legend { display: flex; gap: 14px; margin: 6px 0 2px; font-size: 11px; color: var(--text-3); }
+.pf-pair-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.pf-pair-legend i.ln { width: 14px; border-top: 2px solid var(--text); }
+.pf-pair-legend i.ar { width: 12px; height: 8px; border-radius: 2px; background: linear-gradient(90deg, color-mix(in srgb, var(--c2) 45%, var(--surface)), color-mix(in srgb, var(--accent) 45%, var(--surface))); }
+.pf-pair-chart { position: relative; height: 240px; }
+
+/* 主图图例里各标的此刻的仓位；空头用橙色 */
+.chart-legend .legend-w { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.chart-legend .legend-w.short { color: var(--c2); }
+/* 权益格对比对象的菜单：买入持有 / 同一策略的其他版本 / 其他时间有重叠的策略 */
+.rp-compare { max-width: 260px; }
+.rp-compare span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rp-compare .ico:last-child { width: 12px; height: 12px; color: var(--text-3); }
+.popover.cmp-pop { width: min(360px, calc(100vw - 24px)); max-width: none; }
+.cmp-menu { max-height: min(420px, 60vh); overflow: auto; }
+.menu-head { padding: 8px 10px 4px; font-size: 11px; font-weight: 600; color: var(--text-3); }
+.menu-note { padding: 8px 10px; font-size: 12px; color: var(--text-3); }
+.menu-item[disabled] { opacity: 0.5; cursor: default; }
+.pane-label .bench-name { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; }
+.pane-label .bench-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-label .bench-name[hidden] { display: none; }
+.pane-label .exp-sum { padding-inline-start: 8px; border-inline-start: 1px solid var(--border); color: var(--text-2); font-variant-numeric: tabular-nums; }
+.pane-label .exp-sum:empty { display: none; }
+.pane-label .exp-sum b { font-weight: 600; color: var(--text); }
+
+.rp-research { flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 7px 16px 0; font-size: 12px; }
+.rp-research-count { color: var(--text-2); }
+.rp-research-decision { color: var(--warn); min-width: 0; overflow-wrap: anywhere; }
+.rp-research-details { padding: 2px 0 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.rp-research-details h4 { margin: 0 0 8px; }
+.rp-research-details .badge + .badge { margin-inline-start: 6px; }
+.rp-research-dates { display: flex; flex-wrap: wrap; gap: 6px; }
+.rp-coverage-point { color: var(--warn); font-weight: 600; }
+.rp-coverage-point::before { content: "▪"; margin-inline-end: 4px; }

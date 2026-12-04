@@ -20,6 +20,7 @@ from module.modules.data_panel import DEFAULT_DATA_DIR, load_symbol_kline
 from module.modules.market_data_validation import price_fingerprint
 
 from server import market, robustness_view
+from server.portfolio_report import read_portfolio, summarize_portfolio
 
 _ID_RE = re.compile(r"^[0-9A-Za-z_\-]{6,80}$")
 _SUMMARY_CACHE: dict = {}      # path -> ((mtime_ns, size), summary)
@@ -266,27 +267,39 @@ def cost_totals(trades, trade_count=None):
     return {"fee": fee if fee_known else None, "slippage": slip if slip_known else None, "trades": len(rows)}
 
 
-def fill_cost_totals(result: dict, files: dict) -> None:
+def read_fills(path, count, symbols):
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "rt", encoding="utf-8-sig") as stream:
+        fills = json.load(stream)
+    if not isinstance(fills, list) or type(count) is not int or count != len(fills):
+        raise ValueError("逐笔成交文件与 fill_count 不一致。")
+    for row in fills:
+        if (not isinstance(row, dict) or row.get("symbol") not in symbols or row.get("side") not in ("buy", "sell")
+                or not isinstance(row.get("time"), (str, int))
+                or not all(_finite(row.get(k)) for k in ("fee", "qty", "price", "raw_price"))
+                or min(row["qty"], row["price"], row["raw_price"]) <= 0):
+            raise ValueError("逐笔成交缺少有效的时间、标的、方向、数量、价格或费用。")
+    return fills
+
+
+def fill_cost_totals(result: dict, files: dict, *, fills=None) -> None:
     """留存的成交明细被截断时，改从完整成交文件（_trades.json.gz）合计成本。"""
     costs = result.get("cost_totals")
     path = files.get("trades")
+    if fills is None and (fill_path := files.get("fills")):
+        try:
+            fills = read_fills(fill_path, (result.get("metrics") or {}).get("fill_count"),
+                               result.get("route_symbols") or (result.get("metrics") or {}).get("symbols") or [])
+        except (OSError, ValueError) as error:
+            result.setdefault("import_issues", []).append(str(error))
+    if fills is not None:
+        result["fills"] = fills[:run_history._MAX_STORED_TRADES]
+        result["cost_totals"] = {"fee": sum(f["fee"] for f in fills),
+            "slippage": sum(f["qty"] * abs(f["price"] - f["raw_price"]) for f in fills),
+            "trades": len(fills), "basis": "fills"}
+        return
     if (result.get("params") or {}).get("contract_version") == 2:
         # Portfolio episodes can scale in and out. Only individual fills identify actual slippage.
-        if fill_path := files.get("fills"):
-            try:
-                with gzip.open(fill_path, "rt", encoding="utf-8") as stream:
-                    fills = json.load(stream)
-                count = (result.get("metrics") or {}).get("fill_count")
-                if isinstance(fills, list) and len(fills) == count and all(
-                    isinstance(f, dict) and all(_finite(f.get(k)) for k in ("fee", "qty", "price", "raw_price"))
-                    for f in fills
-                ):
-                    result["cost_totals"] = {"fee": sum(f["fee"] for f in fills),
-                        "slippage": sum(f["qty"] * abs(f["price"] - f["raw_price"]) for f in fills),
-                        "trades": count, "basis": "fills"}
-                    return
-            except (OSError, ValueError):
-                pass
         result["cost_totals"] = costs if costs and costs.get("capped") else None
         return
     if not (costs and costs.get("capped") and path and path.name.endswith((".json", ".json.gz"))):
@@ -309,6 +322,16 @@ def detail(run_id: str, folders=()) -> dict:
     result["source_path"] = str(source)
     files = record_files(source, rec)
     fill_cost_totals(result, files)
+    if "portfolio" in (rec.get("artifacts") or {}):
+        try:
+            path = files["portfolio"]
+            expected = rec.get("portfolio_sha256")
+            with path.open("rb") as stream:
+                if expected is not None and hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                    raise ValueError("组合附件与回测时写入的文件指纹不一致。")
+            result["portfolio"] = summarize_portfolio(read_portfolio(path), result["equity_series"], result["params"])
+        except (KeyError, OSError, ValueError) as error:
+            result.setdefault("import_issues", []).append(f"组合报告不可用：{error}")
     result["artifacts"] = [{"key": key, "name": path.name} for key, path in files.items()]
     return result
 
@@ -327,7 +350,7 @@ def effective_audit(record):
 def record_files(source: Path, record: dict) -> dict:
     root = source.parent
     files = {"record": source}
-    for key in ("equity", "trades", "fills"):
+    for key in ("equity", "trades", "fills", "portfolio"):
         filename = (record.get("artifacts") or {}).get(key)
         if isinstance(filename, str):
             path = (root / filename).resolve()
@@ -368,6 +391,7 @@ def format_detail(rec: dict, run_id: str, summary=None) -> dict:
         "equity_series": rec.get("equity_series") or None,
         "drawdown_series": rec.get("drawdown_series") or None,
         "series_original_count": rec.get("series_original_count"),
+        "benchmark_series": rec.get("benchmark_series") or None,
         "robustness": rb,
         "review": rec.get("review"),
         "rules": rec.get("rules") or [],

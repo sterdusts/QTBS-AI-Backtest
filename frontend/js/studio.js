@@ -22,6 +22,19 @@ let seq = 0;
 const uid = (p = "i") => `${p}${Date.now().toString(36)}${(++seq).toString(36)}`;
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const looksLikeCode = (s) => /def\s+generate_signals\s*\(/.test(s);
+// 非整数杠杆 → [整数杠杆, 仓位比例%]，名义仓位不变（与后端 split_leverage 同一算法）。
+// 交易所只能设整数杠杆；引擎按全仓记账，结果只取决于 杠杆 × 仓位比例，所以 1.5x × 100% ≡ 2x × 75%。
+// 杠杆向上取整，优先找仓位比例刚好两位小数的组合（2.5x → 4x × 62.5%）。
+function splitLeverage(lev, pos = 100) {
+  const exposure = lev * pos;
+  const base = Math.max(1, Math.ceil(lev - 1e-9));
+  for (let c = base; c <= Math.min(base + 10, 200); c++) {
+    const p = exposure / c;
+    if (Math.abs(p * 100 - Math.round(p * 100)) < 1e-6) return [c, Math.round(p * 100) / 100];
+  }
+  return [base, Math.round((exposure / base) * 100) / 100];
+}
+const fmtX = (x) => String(Math.round(x * 100) / 100);
 const RUNNING = ["queued", "running"];
 // 留档里的特殊「本轮消息」（不是用户原话）用标记存，显示时再翻译
 const turnText = (s) => (s && s.startsWith("@@") ? t(`turn.${s.slice(2)}`) : s);
@@ -112,6 +125,7 @@ export function renderStudio(view, opts = {}) {
         <div class="threads-list lib-tree"><div class="empty">${icon("loader", "spin")}</div></div>
         <div class="col-resizer" data-resize="side" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${esc(t("layout.resizeSide"))}" title="${esc(t("layout.resizeTip"))}"></div>
       </aside>
+      <button type="button" class="col-rail rail-chat" data-act="chat-expand" title="${esc(t("layout.expandChat"))}" aria-label="${esc(t("layout.expandChat"))}">${icon("panelLeft")}<span>${esc(t("layout.chat"))}</span></button>
       <section class="chat">
         <div class="chat-bar">
           <button class="btn btn-ghost btn-sm icon-btn library-expand" data-act="library-expand" title="${esc(t("library.expand"))}" aria-label="${esc(t("library.expand"))}">${icon("panelLeft")}</button>
@@ -121,6 +135,7 @@ export function renderStudio(view, opts = {}) {
             <button role="tab" data-mode="inquiry" aria-selected="false">${icon("sparkles")}<span>${t("mode.inquiry")}</span></button>
           </div>
           <div class="chat-bar-tools" hidden></div>
+          <button class="btn btn-ghost btn-sm icon-btn chat-collapse" data-act="chat-collapse" title="${esc(t("layout.collapseChat"))}" aria-label="${esc(t("layout.collapseChat"))}">${icon("panelLeft")}</button>
         </div>
         <div class="mode-pane pane-backtest">
         <div class="chat-scroll"><div class="chat-inner"></div></div>
@@ -138,6 +153,7 @@ export function renderStudio(view, opts = {}) {
         <div class="mode-pane pane-inquiry" hidden></div>
         <div class="col-resizer" data-resize="chat" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${esc(t("layout.resizeChat"))}" title="${esc(t("layout.resizeTip"))}"></div>
       </section>
+      <button type="button" class="col-rail rail-report" data-act="report-expand" title="${esc(t("layout.expandReport"))}" aria-label="${esc(t("layout.expandReport"))}">${icon("panelRight")}<span data-rail-title>${esc(t("layout.report"))}</span></button>
     </div>`;
 
   const studioEl = view.querySelector(".studio");
@@ -159,12 +175,24 @@ export function renderStudio(view, opts = {}) {
     if (layout.chat) studioEl.style.setProperty("--chat-w", `${layout.chat}px`); else studioEl.style.removeProperty("--chat-w");
     studioEl.classList.toggle("chat-sized", Boolean(layout.chat));
     studioEl.classList.toggle("lib-collapsed", Boolean(layout.collapsed));
+    // 对话栏 / 图表栏折叠成窄条（只在打开报告、宽屏时生效，见 styles.css），两者不同时折叠
+    studioEl.classList.toggle("chat-collapsed", Boolean(layout.chatCollapsed));
+    studioEl.classList.toggle("report-collapsed", Boolean(layout.reportCollapsed));
   }
   function setCollapsed(on) {
     layout.collapsed = on;
     applyLayout();
     saveLayout(layout);
     (on ? view.querySelector('[data-act="library-expand"]') : view.querySelector('[data-act="library-collapse"]'))?.focus();
+  }
+  function setPanelCollapsed(which, on) {
+    layout[which === "chat" ? "chatCollapsed" : "reportCollapsed"] = on;
+    if (on) layout[which === "chat" ? "reportCollapsed" : "chatCollapsed"] = false;
+    applyLayout();
+    saveLayout(layout);
+    const target = on ? view.querySelector(which === "chat" ? '[data-act="chat-expand"]' : '[data-act="report-expand"]')
+      : which === "chat" ? view.querySelector('[data-act="chat-collapse"]') : null;
+    target?.focus();
   }
   function resizeTo(which, width) {
     const total = studioEl.clientWidth;
@@ -482,8 +510,11 @@ export function renderStudio(view, opts = {}) {
         sourceIndex.delete(source.id);
         await indexSource(source.id);
         loadStats();
-        if (source.kind === "file") await openExternal(source.id, "file", undefined, { reveal: true });
-        else listEl.querySelector(`[data-group="${CSS.escape(source.id)}"]`)?.closest(".lib-group")?.scrollIntoView({ block: "start" });
+        if (source.kind === "file") {
+          const reports = sourceIndex.get(source.id)?.reports || [];
+          const first = reports.find((entry) => entry.id === "full") ?? reports[0];
+          if (first) await openExternal(source.id, first.id, undefined, { reveal: true });
+        } else listEl.querySelector(`[data-group="${CSS.escape(source.id)}"]`)?.closest(".lib-group")?.scrollIntoView({ block: "start" });
         save();
       },
     });
@@ -600,7 +631,14 @@ export function renderStudio(view, opts = {}) {
   }
 
   function changeList(changes) {
-    return Object.entries(changes).map(([k, v]) => `<dt>${esc(t(`cfg.${k}`))}</dt><dd><span class="badge accent">${t("studio.changed")}</span> <bdi dir="ltr">${esc(v.from === "@today" ? t("cfg.today") : v.from ?? "—")} → <b>${esc(v.to)}</b></bdi></dd>`).join("");
+    const show = (x) => (x === "@today" || x === "" ? t("cfg.today") : x ?? "—");
+    return Object.entries(changes).map(([k, v]) => `<dt>${esc(t(`cfg.${k}`))}</dt><dd><span class="badge accent">${t("studio.changed")}</span> <bdi dir="ltr">${esc(show(v.from))} → <b>${esc(show(v.to))}</b></bdi></dd>`).join("");
+  }
+
+  // 用户说了小数杠杆（1.5 倍）→ 后端换成整数杠杆 × 仓位比例；卡片上讲清楚为什么杠杆和仓位比例都变了
+  function levSplitNote(s) {
+    if (!s || !isNum(s.requested) || !isNum(s.leverage) || !isNum(s.position_size_percent)) return "";
+    return `<div class="interp-note">${icon("info")}<span>${esc(t("studio.levSplit", { req: fmtX(s.requested), lev: s.leverage, pos: fmtX(s.position_size_percent), x: fmtX(isNum(s.exposure) ? s.exposure : s.leverage * s.position_size_percent / 100) }))}</span></div>`;
   }
 
   function interpCard(it) {
@@ -612,7 +650,7 @@ export function renderStudio(view, opts = {}) {
       return `<div class="ai">${aiLabel()}<div class="ai-card">
         <h3>${t(it.data.intent === "modify_strategy" ? "studio.modifyTitle" : "studio.rulesTitle")}${it.data.title ? ` <span class="badge">${esc(it.data.title)}</span>` : ""}</h3>
         <div class="dim" style="font-size:12.5px">${t("studio.rulesSub")}</div>
-        <dl class="rules">${rows}</dl>${cfgRows}
+        <dl class="rules">${rows}</dl>${cfgRows}${cfgRows ? levSplitNote(it.levSplit) : ""}
         <details class="raw"><summary>${t("studio.fullDesc")}</summary><pre class="prompt-pre" dir="auto">${esc(it.data.description)}</pre></details>
         ${pending ? `<div class="card-actions"><button class="btn btn-sm btn-primary" data-act="confirm" data-item="${it.id}">${icon("check")}${t("studio.confirmRun")}</button><button class="btn btn-sm" data-act="revise" data-item="${it.id}">${icon("edit")}${t("studio.revise")}</button></div>` : done}
       </div></div>`;
@@ -620,7 +658,7 @@ export function renderStudio(view, opts = {}) {
     if (it.kind === "rerun") {
       return `<div class="ai">${aiLabel()}<div class="ai-card">
         <h3>${t("studio.rerunTitle")}</h3><div class="dim" style="font-size:12.5px">${t("studio.rerunSub")}</div>
-        <dl class="rules">${changeList(it.changes)}</dl>
+        <dl class="rules">${changeList(it.changes)}</dl>${levSplitNote(it.levSplit)}
         ${pending ? `<div class="card-actions"><button class="btn btn-sm btn-primary" data-act="confirm" data-item="${it.id}">${icon("play")}${t("studio.rerun")}</button><button class="btn btn-sm" data-act="dismiss" data-item="${it.id}">${t("studio.never")}</button></div>` : done}
       </div></div>`;
     }
@@ -675,12 +713,13 @@ export function renderStudio(view, opts = {}) {
   function suggestions(last) {
     if (!last || busy(st.threadId)) return "";
     const s = [];
+    if (Object.keys(pendingCfg(st.threadId)).length) s.push(["rerun-cfg", "sug.rerunCfg"]);
     if (last.has_detail && String(last.start) < "2022-06-01" && String(last.end) > "2022-06-01") s.push(["range", "sug.bear22"]);
     if (last.has_robustness) s.push(["robust", "sug.oos"]);
     s.push(["say", "sug.stop"]);
     if (last.symbol === "BTCUSDT") s.push(["eth", "sug.eth"]);
     if ((last.leverage ?? 1) > 1) s.push(["lev1", "sug.lev1"]);
-    return `<div class="suggests">${s.map(([k, key]) => `<button class="chip" data-suggest="${k}" data-text="${esc(t(key))}">${esc(t(key))}</button>`).join("")}</div>`;
+    return `<div class="suggests">${s.map(([k, key]) => `<button class="chip${k === "rerun-cfg" ? " go" : ""}" data-suggest="${k}" data-text="${esc(t(key))}">${k === "rerun-cfg" ? icon("play") : ""}${esc(t(key))}</button>`).join("")}</div>`;
   }
 
   function renderChat({ keepScroll = false } = {}) {
@@ -755,18 +794,22 @@ export function renderStudio(view, opts = {}) {
     st.cfg = next;
     if (st.threadId) cfgByThread.set(st.threadId, next);
     renderChips();
+    if (!st.external && current()) renderChat({ keepScroll: true });
   }
 
   function renderChips() {
     const th = current(), last = th ? lastRun(th.id) : null;
     const locked = last?.code_symbols;
     const c = st.cfg;
+    // 改过、还没跑过的配置（与这个会话上一版不同）标出来，提示「下一次回测会用新值」
+    const pend = th ? pendingCfg(th.id) : {};
+    const mark = (...keys) => keys.some((k) => pend[k]) ? ` changed" title="${esc(t("cfg.changedTip"))}` : "";
     chipsEl.innerHTML = `
-      <button class="chip" data-cfg="symbol" title="${esc(t(locked ? "cfg.lockedTip" : "cfg.symbol"))}">${locked ? icon("lock") : ""}${esc(c.symbol)}</button>
-      <button class="chip" data-cfg="tf">${esc(c.tf)}</button>
-      <button class="chip" data-cfg="range" dir="ltr">${esc(c.start)} → ${c.end ? esc(c.end) : esc(t("cfg.today"))}</button>
-      <button class="chip" data-cfg="money">${Number(c.cash).toLocaleString("en-US")} USDT · ${c.pos}% · ${c.lev}x</button>
-      <button class="chip" data-cfg="cost">${t("cfg.fee")} ${c.fee}% · ${t("cfg.slip")} ${c.slip}%</button>`;
+      <button class="chip${pend.symbol ? " changed" : ""}" data-cfg="symbol" title="${esc(t(pend.symbol ? "cfg.changedTip" : locked ? "cfg.lockedTip" : "cfg.symbol"))}">${locked ? icon("lock") : ""}${esc(c.symbol)}</button>
+      <button class="chip${mark("tf")}" data-cfg="tf">${esc(c.tf)}</button>
+      <button class="chip${mark("start", "end")}" data-cfg="range" dir="ltr">${esc(c.start)} → ${c.end ? esc(c.end) : esc(t("cfg.today"))}</button>
+      <button class="chip${mark("cash", "pos", "lev")}" data-cfg="money">${Number(c.cash).toLocaleString("en-US")} USDT · ${c.pos}% · ${c.lev}x</button>
+      <button class="chip${mark("fee", "slip")}" data-cfg="cost">${t("cfg.fee")} ${c.fee}% · ${t("cfg.slip")} ${c.slip}%</button>`;
     ta.placeholder = th && runsOf(th.id).length ? t("studio.phContinue") : t("studio.phNew");
     save();
   }
@@ -783,17 +826,44 @@ export function renderStudio(view, opts = {}) {
         <label class="field">${t("cfg.endHint")}<input class="input" type="date" name="end" value="${c.end}"></label></div>
         <div style="display:flex;gap:6px"><button type="button" class="chip" data-quick="1">${t("cfg.q1")}</button><button type="button" class="chip" data-quick="3">${t("cfg.q3")}</button><button type="button" class="chip" data-quick="all">${t("cfg.qall")}</button></div>`,
       money: `<h4>${t("cfg.money")}</h4><div class="field-row"><label class="field">${t("cfg.cash")} (USDT)<input class="input" type="number" min="1" name="cash" value="${c.cash}"></label>
-        <label class="field">${t("cfg.lev")}<input class="input" type="number" min="1" max="200" step="1" name="lev" value="${c.lev}"></label></div>
-        <label class="field">${t("cfg.pos")} (%)<input class="input" type="number" min="1" max="100" name="pos" value="${c.pos}"></label>`,
+        <label class="field">${t("cfg.lev")}<input class="input" type="number" min="1" max="200" step="any" name="lev" value="${c.lev}" dir="ltr"></label></div>
+        <label class="field">${t("cfg.pos")} (%)<input class="input" type="number" min="1" max="100" step="any" name="pos" value="${c.pos}" dir="ltr"></label>
+        <div class="pop-hint" data-exposure></div>
+        <div class="lev-split" hidden><span></span><button type="button" class="btn btn-sm" data-split></button></div>`,
       cost: `<h4>${t("cfg.cost")}</h4><div class="field-row"><label class="field">${t("cfg.fee")} (%)<input class="input" type="number" min="0" step="0.01" name="fee" value="${c.fee}"></label>
         <label class="field">${t("cfg.slip")} (%)<input class="input" type="number" min="0" step="0.01" name="slip" value="${c.slip}"></label></div>`,
     };
     popover(anchor, `${forms[key]}<div class="pop-error" style="font-size:12px;color:var(--red)"></div><div class="pop-actions"><button class="btn btn-sm" data-pop="cancel">${t("common.cancel")}</button><button class="btn btn-sm btn-primary" data-pop="ok">${t("common.apply")}</button></div>`, (pop) => {
       let tf = c.tf;
       const err = pop.querySelector(".pop-error");
+      // 杠杆 / 仓位比例一改就重算：名义倍数一直可见；杠杆不是整数时给出等价的整数组合
+      let split = null;
+      const syncMoney = () => {
+        const levIn = pop.querySelector('[name="lev"]'), posIn = pop.querySelector('[name="pos"]');
+        if (!levIn) return;
+        const lev = +levIn.value, pos = +posIn.value;
+        const ok = lev > 0 && lev <= 200 && pos > 0 && pos <= 100;
+        pop.querySelector("[data-exposure]").textContent = ok ? t("cfg.exposure", { x: fmtX(lev * pos / 100) }) : "";
+        const box = pop.querySelector(".lev-split");
+        split = ok && !Number.isInteger(lev) ? splitLeverage(lev, pos) : null;
+        box.hidden = !split;
+        if (split) {
+          box.querySelector("span").textContent = t("cfg.levSplit", { req: fmtX(lev), lev: split[0], pos: fmtX(split[1]) });
+          box.querySelector("button").textContent = t("cfg.levSplitApply", { lev: split[0], pos: fmtX(split[1]) });
+          err.textContent = "";
+        }
+      };
+      pop.addEventListener("input", syncMoney);
+      syncMoney();
       pop.addEventListener("click", (e) => {
         const b = e.target.closest("button");
         if (!b) return;
+        if (b.hasAttribute("data-split") && split) {
+          pop.querySelector('[name="lev"]').value = split[0];
+          pop.querySelector('[name="pos"]').value = split[1];
+          syncMoney();
+          return;
+        }
         if (b.dataset.v) { tf = b.dataset.v; pop.querySelectorAll("[data-v]").forEach((x) => x.classList.toggle("on", x === b)); }
         if (b.dataset.quick) {
           const s = pop.querySelector('[name="start"]');
@@ -820,6 +890,7 @@ export function renderStudio(view, opts = {}) {
           if (key === "money") {
             const cash = +v("cash"), lev = +v("lev"), pos = +v("pos");
             if (!(cash > 0)) { err.textContent = t("cfg.e.cash"); return; }
+            if (split) { pop.querySelector(".lev-split button").focus(); return; }   // 小数杠杆：先点上面的等价换算
             if (!Number.isInteger(lev) || lev < 1 || lev > 200) { err.textContent = t("cfg.e.lev"); return; }
             if (!(pos > 0 && pos <= 100)) { err.textContent = t("cfg.e.pos"); return; }
             c.cash = cash; c.lev = lev; c.pos = pos;
@@ -858,6 +929,7 @@ export function renderStudio(view, opts = {}) {
     syncHash();
     const r = await renderReport(el, runId, {
       tab, range, record, focus: st.focus, onClose: closeReport, onFocusToggle: toggleFocus,
+      onCollapse: () => setPanelCollapsed("report", true),
       onRerunCode: record ? null : (code, run, opts) => rerunWithCode(code, run, opts),
       onRobustnessReady: () => refreshCurrent(),
       onTradeSelect: () => inquiry?.syncCurrent(),
@@ -872,6 +944,8 @@ export function renderStudio(view, opts = {}) {
     });
     if (token !== openToken || destroyed) { r.destroy(); return; }
     report = r;
+    const railTitle = view.querySelector("[data-rail-title]");
+    if (railTitle) railTitle.textContent = r.run?.title ? `${r.run.title}${r.run.version != null ? ` · v${r.run.version}` : ""}` : t("layout.report");
     if (span) r.focusRange(span);
     inquiry?.syncCurrent();
   }
@@ -1030,12 +1104,12 @@ export function renderStudio(view, opts = {}) {
         run_context: runContext(last),
       });
       list.splice(list.indexOf(thinking), 1);
-      const changes = diffChanges(data.config_changes || {});
+      const changes = runChanges(diffChanges(data.config_changes || {}), th.id);
       if (data.intent === "question") list.push({ type: "interp", kind: "answer", id: uid(), text: data.answer, turn });
       else if (data.intent === "rerun_params") {
-        if (!Object.keys(changes).length) list.push({ type: "interp", kind: "answer", id: uid(), textKey: "studio.noCfgChange", turn });
-        else list.push({ type: "interp", kind: "rerun", id: uid(), status: "pending", changes, text, turn });
-      } else list.push({ type: "interp", kind: "rules", id: uid(), status: "pending", data, changes, text, turn });
+        if (!Object.keys(changes).length) list.push({ type: "interp", kind: "answer", id: uid(), textKey: last ? "studio.sameCfg" : "studio.noCfgChange", turn });
+        else list.push({ type: "interp", kind: "rerun", id: uid(), status: "pending", changes, levSplit: data.leverage_split || null, text, turn });
+      } else list.push({ type: "interp", kind: "rules", id: uid(), status: "pending", data, changes, levSplit: data.leverage_split || null, text, turn });
     } catch (e) {
       const i = list.indexOf(thinking);
       if (i >= 0) list.splice(i, 1);
@@ -1051,6 +1125,33 @@ export function renderStudio(view, opts = {}) {
       const key = CHANGE_KEYS[k];
       if (!key || String(st.cfg[key]) === String(v)) continue;
       out[key] = { from: st.cfg[key] || (key === "end" ? "@today" : "—"), to: v };
+    }
+    return out;
+  }
+
+  // 配置标签上改过、还没跑过的项：和这个会话上一版回测的配置逐项比（没有上一版就没有「待跑」）
+  function pendingCfg(threadId) {
+    const last = lastRun(threadId);
+    if (!last) return {};
+    const base = cfgFromRun(last, st.cfg), out = {};
+    for (const k of Object.values(CHANGE_KEYS)) {
+      if (String(base[k] ?? "") === String(st.cfg[k] ?? "")) continue;
+      out[k] = { from: base[k] === "" && k === "end" ? "@today" : base[k] ?? "—", to: st.cfg[k] };
+    }
+    return out;
+  }
+
+  // 这一轮真正要跑的改动 = 标签上已改未跑的 + 这句话里要改的（后者优先）。
+  // 以前只拿「这句话」和标签比：先在标签里改成 2x · 75%、再说「用这个参数重跑」或「2 倍杠杆 75% 仓位」，
+  // 都会被当成「没改」——明明和上一版不同。
+  function runChanges(asked, threadId) {
+    const out = { ...pendingCfg(threadId) };
+    const last = lastRun(threadId);
+    const base = last ? cfgFromRun(last, st.cfg) : null;
+    for (const [k, v] of Object.entries(asked)) {
+      // 改回上一版的值：要把标签上的待跑改动撤掉（仍要应用），显示成「标签值 → 上一版值」
+      if (base && String(base[k] ?? "") === String(v.to ?? "") && out[k]) { out[k] = { from: st.cfg[k], to: v.to }; continue; }
+      out[k] = out[k] ? { from: out[k].from, to: v.to } : v;
     }
     return out;
   }
@@ -1260,8 +1361,9 @@ export function renderStudio(view, opts = {}) {
         case "robust": return openReport(last.id, { tab: "robust" });
         case "eth":
           if (last.code_symbols) return send(b.dataset.text);
-          return localRerun({ symbol: { from: st.cfg.symbol, to: "ETHUSDT" } });
-        case "lev1": return localRerun({ lev: { from: st.cfg.lev, to: 1 } });
+          return localRerun(runChanges({ symbol: { from: st.cfg.symbol, to: "ETHUSDT" } }, th.id));
+        case "lev1": return localRerun(runChanges({ lev: { from: st.cfg.lev, to: 1 } }, th.id));
+        case "rerun-cfg": return localRerun(pendingCfg(th.id));
         default: return send(b.dataset.text);
       }
     }
@@ -1271,15 +1373,18 @@ export function renderStudio(view, opts = {}) {
       case "library-toggle": return setMobileLibrary(!studioEl.classList.contains("library-visible"));
       case "library-collapse": return setCollapsed(true);
       case "library-expand": return setCollapsed(false);
+      case "chat-collapse": return setPanelCollapsed("chat", true);
+      case "chat-expand": return setPanelCollapsed("chat", false);
+      case "report-expand": return setPanelCollapsed("report", false);
       case "library-close": return setMobileLibrary(false);
       case "library-add": return addSourceMenu(b);
       case "library-relink": {
         const source = sourceById(b.dataset.sourceId);
         return source && sourcePicker(source.kind, source);
       }
-      case "library-open": return openExternal(st.external?.source, st.external?.id);
+      case "library-open": setPanelCollapsed("report", false); return openExternal(st.external?.source, st.external?.id);
       case "send": return send(ta.value);
-      case "open": return openReport(b.dataset.run);
+      case "open": setPanelCollapsed("report", false); return openReport(b.dataset.run);   // 图表栏折叠着时点「打开报告」先展开
       case "code": return openReport(b.dataset.run, { tab: "code" });
       case "robust": return openReport(b.dataset.run, { tab: "robust" });
       case "confirm": return confirm(b.dataset.item);

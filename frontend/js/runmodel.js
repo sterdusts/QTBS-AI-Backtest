@@ -35,7 +35,7 @@ export async function loadRunModel(id, { withBars = true, record } = {}) {
   const hasCurve = (run.equity_series?.length || run.equity?.length) > 0;
   // 只要权益时：新记录自带带时间的权益和基准，不必拉 K 线（九年 4h K 线要好几秒）
   const needBars = withBars || !run.equity_series?.length || run.bh_return_pct == null;
-  const usesExternalPrices = run.external || run.params?.data_binding_version;
+  const usesExternalPrices = run.portfolio || run.external || run.params?.data_binding_version;
   if (!usesExternalPrices && needBars && hasCurve && symbols.length && run.timeframe && run.start) {
     try {
       const res = await Promise.all(symbols.map((s) => api.kline(s, run.timeframe, run.start, run.end, run.market_data)));

@@ -631,7 +631,7 @@ class PortfolioBacktestCore:
                     s: (
                         float(qty[s] * last_close[s] / equity_close)
                         if qty[s] != 0.0 and equity_close > 0
-                        else 0.0
+                        else (0.0 if qty[s] == 0.0 else None)
                     )
                     for s in symbols
                 },

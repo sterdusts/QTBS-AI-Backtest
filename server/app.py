@@ -11,7 +11,9 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from module.AI import api_config
 from module.AI.api_config import ENV_PATH
+from module.modules import app_settings
 from module.AI.deepseek_strategy_interpreter import interpret_strategy_with_deepseek
 from module.modules import fetch_queue
 from module.modules.data_panel import DEFAULT_DATA_DIR, list_local_symbols
@@ -69,7 +71,7 @@ def _api_key_configured() -> bool:
         return False
 
 
-def create_app(*, start_background: bool = True, extra_hosts: tuple = (), library_path=None, data_root=None) -> FastAPI:
+def create_app(*, start_background: bool = False, extra_hosts: tuple = (), library_path=None, data_root=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app):
         if start_background:
@@ -106,15 +108,30 @@ def create_app(*, start_background: bool = True, extra_hosts: tuple = (), librar
     # ------------------------------------------------------------ 配置
     @app.get("/api/config")
     def config():
+        settings = app_settings.load_settings()   # 设置页改过的模型名 / 默认运行配置（存在本机 Past_data/settings.json）
         return {
             "api_key_configured": _api_key_configured(),
-            "models": {"generate": "deepseek-v4-flash", "review": "deepseek-v4-pro", "interpret": "deepseek-v4-flash",
-                       "inquiry": "deepseek-v4-pro"},
-            "defaults": {"symbol": "BTCUSDT", "timeframe": "4h", "start": "2017-01-01", "initial_cash": 1000,
-                         "leverage": 1, "position_size_percent": 100, "fee_rate_percent": 0.05, "slippage_percent": 0},
-            "timeframes": ["1m", "5m", "15m", "1h", "4h", "1d"],
+            "auto_update_on_start": start_background,
+            "models": settings["models"],
+            "model_suggestions": app_settings.MODEL_SUGGESTIONS,
+            "defaults": settings["defaults"],
+            "timeframes": app_settings.TIMEFRAMES,
             "symbols": list_local_symbols(DEFAULT_DATA_DIR),
         }
+
+    @app.put("/api/config")
+    def update_config(body: dict = Body(...)):
+        """设置页保存：models / defaults 校验后写入本机设置文件；api_key 只写进 .env，不回传。"""
+        try:
+            # 先把各项都校验一遍，任何一项不对就什么都不写（不会出现 Key 改了、模型没改上的半截状态）
+            app_settings.clean_models(body.get("models") or {})
+            app_settings.clean_defaults(body.get("defaults") or {})
+            if body.get("api_key"):
+                api_config.set_api_key(body["api_key"])
+            app_settings.save_settings(models=body.get("models"), defaults=body.get("defaults"))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        return config()
 
     # ------------------------------------------------------------ 留档 / 会话
     @app.get("/api/runs")

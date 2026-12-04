@@ -19,7 +19,9 @@ async function req(method, url, body) {
   try { data = await r.json(); } catch { /* 非 JSON 响应 */ }
   if (!r.ok) {
     const detail = data && data.detail;
-    const err = new Error(typeof detail === "string" ? detail : t("err.http", { status: r.status }));
+    // 405 = 服务端有这个地址、但不认这个请求方式：页面已经是新版、后台服务还是旧版（改了代码没重启）
+    const text = r.status === 405 ? t("err.outdated") : typeof detail === "string" ? detail : t("err.http", { status: r.status });
+    const err = new Error(text);
     err.status = r.status;
     throw err;
   }
@@ -33,6 +35,12 @@ function once(key, fn) {
 
 export const api = {
   config: () => once("config", () => req("GET", "/api/config")),
+  // 设置页保存：返回新的完整配置，并替换缓存（工作台新会话随即用新的默认配置）
+  saveConfig: async (body) => {
+    const fresh = await req("PUT", "/api/config", body);
+    cache.set("config", Promise.resolve(fresh));
+    return fresh;
+  },
   runs: () => req("GET", "/api/runs"),
   run: (id) => req("GET", `/api/runs/${encodeURIComponent(id)}`),
   threads: () => req("GET", "/api/threads"),

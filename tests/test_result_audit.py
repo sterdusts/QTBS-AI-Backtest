@@ -226,6 +226,32 @@ def test_new_runs_carry_drawdown_window_and_reaudit_backfills_it(client, runs_di
     assert {k: again[k] for k in m} == m
 
 
+def test_new_runs_carry_benchmark_series_and_reaudit_backfills_it(client, runs_dir):
+    r = client.post("/api/jobs", json={"kind": "rerun", "code": GOOD, "thread_id": "tdbench1",
+                                       "thread_title": "持有线", "cfg": {"start": "2023-01-01"}})
+    job = _wait(client, r.json()["id"])
+    assert job["status"] == "done", job
+    run = client.get(f"/api/runs/{job['run_id']}").json()
+    bench, equity = run["benchmark_series"], run["equity_series"]
+    cash = run["params"]["initial_cash"]
+    # 与权益序列逐点对齐；起点 = 初始资金 × 首根收盘 / 首根开盘，末点 = 初始资金 × (1 + 买入持有收益)
+    assert [t for t, _ in bench] == [t for t, _ in equity]
+    assert all(v is not None and v > 0 for _, v in bench)
+    assert bench[-1][1] == pytest.approx(cash * (1 + run["bh_return_pct"] / 100), rel=1e-9)
+
+    # 旧留档没有这条序列：补核重跑逐笔一致时用同一份 K 线补上，结果和新回测存的一样
+    path = next(runs_dir.glob(f"run_{job['run_id']}.json"))
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    del rec["benchmark_series"]
+    path.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+    assert client.get(f"/api/runs/{job['run_id']}").json()["benchmark_series"] is None
+    audit = client.post(f"/api/runs/{job['run_id']}/audit").json()["audit"]
+    assert next(c for c in audit["checks"] if c["key"] == "reproduce")["status"] == "passed"
+    again = client.get(f"/api/runs/{job['run_id']}").json()["benchmark_series"]
+    assert [t for t, _ in again] == [t for t, _ in bench]
+    assert [v for _, v in again] == pytest.approx([v for _, v in bench], rel=1e-12)
+
+
 def test_failed_display_audit_never_publishes_run(client, runs_dir, monkeypatch):
     monkeypatch.setattr(result_audit, "check_display",
                        lambda *_: {"key": "display", "status": "failed", "params": {"problems": ["trades"]}})
@@ -303,8 +329,16 @@ def generate_signals(data):
     prepared = {"route_version": 2, "route_symbols": ["BTCUSDT", "ETHUSDT"],
                 "display_symbol": "BTCUSDT + ETHUSDT", "strategy_code": code, "timeframe": "4h",
                 "data": {"BTCUSDT": df, "ETHUSDT": other}, "price_market": "spot"}
-    result = run_prepared(prepared, ENGINE)["result"]
+    run = run_prepared(prepared, ENGINE)
+    result = run["result"]
     assert result_audit.check_ledger(result, ENGINE["initial_cash"], 2)["status"] == "passed"
+    match = lambda run: next(c for c in result_audit.audit_backtest(
+        prepared, run, ENGINE, strategy_code=code)["checks"] if c["key"] == "engine_match")
+    assert match(run)["status"] == "passed"
+    mismatch = copy.deepcopy(run)
+    mismatch["result"]["exposure_curve"][3]["ETHUSDT"] *= -1
+    mismatch["result"]["fills"][-1]["fee"] += 1
+    assert match(mismatch)["params"]["problems"] == ["fills", "exposure"]
     forged = copy.deepcopy(result)
     forged["trades"][0]["net_pnl"] += 10
     assert result_audit.check_ledger(forged, ENGINE["initial_cash"], 2)["params"]["problems"] == ["pnl_sum"]

@@ -20,6 +20,7 @@
 
 - `GET /api/data/catalog` 查看已登记的文件、路径、市场、粒度、时间范围、存放方式、列映射和版本。
 - `POST /api/data/resolve` 查询覆盖，纯读。完整时返回可复用的 `parts`，含数据编号和所需区间。部分覆盖时返回 `missing`。较细 K 线可以用于聚合成较粗粒度，`aggregate_to` 标明需要做的步骤。行情文件中的缺行仍为缺口。
+- `POST /api/data/plan` 接受 `{"requests":[...]}` 批量查找场景所需数据。默认只读。每项返回 `resolution.inputs`（按数据编号及版本锁定）、`parts[].reads`（按窗口取标准 CSV）、缺口与正在处理的预约。同一口径优先选精确周期和可固定版本的数据。显式传入 `acquire_missing: true` 才会返回实际补拉任务 `job_ids`。等待完成后再查一次，可获得当前的可用版本。
 - `POST /api/data/acquire` 使用同一个查询参数。如果已有覆盖，返回 `reused`。否则合并同市场、标的的活动请求，返回 `job.id`。内置拉取按缺失区间请求 Binance 现货或 USDT 永续分钟 K 线，保存到原生存放位置。其他数据可用自有工具采集并登记。
 - `GET /api/data/acquisitions/<id>` 查询合并后的任务、尝试过的区间、错误和复核结果。成功请求但无新增行的区间暂缓重复拉取 24 小时，仍显示缺口。确需重查可在请求中提供 `retry_empty: true`。网络或上游失败不会按空数据处理。
 - `GET /api/data/datasets/<id>/file` 返回原始字节。同机 Agent 也可以直接读取 `path`。
@@ -31,6 +32,14 @@
 { "venue": "binance", "market": "perpetual", "symbol": "BTCUSDT", "kind": "kline",
   "interval": "1h", "variant": "exchange", "start": "2024-01-01", "end": "2024-01-02" }
 ```
+
+## 多 Agent 自采协作
+
+自有采集器可以自愿预约缺口。调用 `POST /api/data/claims`，并传入 `{"window": {…}, "owner": "agent-a", "ttl_seconds": 900}`，其中 `window` 与单次覆盖请求结构相同。接口只授予尚未覆盖、也未被预约的区间。
+
+- 按 `claim.ranges` 采集。响应的 `waiting_on_claims` 显示同一个数据口径被其他任务占用的区间和到期时间。只受到待处理重叠时可稍后重新查覆盖，已经完整时返回 `reused`。
+- 采集完成后按原文件路径或托管方式登记数据，再 `DELETE /api/data/claims/<id>` 释放预约。长任务可用 `PUT /api/data/claims/<id>` 续期。进程退出后预约会自动过期。预约只协调工作，覆盖取决于实际数据。Binance 内置的区间补拉会避开其他采集器已预约的同口径原生分钟区间。
+- 有数据的 Agent 可以直接通过本机路径读取，或仅发布标准报告。文件哈希用来复用相同内容，至少用 `venue/market/symbol/kind/interval/variant` 区分不同来源和口径。非规则事件序列可登记并复用文件，目录只显示已观察到的时间范围。
 
 ## 自采数据登记
 

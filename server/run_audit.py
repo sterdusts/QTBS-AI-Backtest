@@ -89,25 +89,28 @@ def audit_record(run_id, folders=(), *, catalog=None):
     path = records.path_of(run_id, folders)
     with _LOCK:
         record = run_history.load_run_record(path)
-        audit, backfill = _audit(record, path, catalog)
+        audit, backfill, extra = _audit(record, path, catalog)
 
         def update(latest):
             latest["audit"] = audit
             for key, value in backfill.items():
                 latest.setdefault("metrics", {}).setdefault(key, value)
+            for key, value in extra.items():   # 记录级的补算（目前只有买入持有序列），已有的不覆盖
+                if not latest.get(key):
+                    latest[key] = value
 
         run_history.update_run_record(path, update)
     return audit
 
 
 def _audit(record, path=None, catalog=None):
-    """返回 (audit, 可补进留档 metrics 的字段)。"""
+    """返回 (audit, 可补进留档 metrics 的字段, 可补进留档本身的字段)。"""
     code = record.get("strategy_code") or ""
     p = record.get("params") or {}
     m = record.get("metrics") or {}
     checks = []
     if not code.strip():
-        return result_audit.wrap([_check("rerun", "skipped", reason="no strategy code in the record")]), {}
+        return result_audit.wrap([_check("rerun", "skipped", reason="no strategy code in the record")]), {}, {}
     uses_triggers = bool(_TRIGGER_RE.search(code))
     if uses_triggers and p.get("trigger_timing") != result_audit.TRIGGER_TIMING:
         checks.append(_check("legacy_trigger_timing", "failed"))
@@ -127,7 +130,7 @@ def _audit(record, path=None, catalog=None):
                     for item in refs if item.get("dataset_id")]
             if catalog is None or not pins or not all(pin["revision"] for pin in pins):
                 checks.append(_check("rerun", "skipped", reason="catalog revision unavailable"))
-                return result_audit.wrap(checks), {}
+                return result_audit.wrap(checks), {}, {}
             prepared = prepare_catalog_run(catalog, code, {"symbol": symbols[0], "timeframe": p.get("timeframe")},
                 {"start_ms": p["data_window_start_ms"], "end_ms": p["data_window_end_ms"],
                  "funding": p.get("funding_policy"), "pins": pins})
@@ -140,10 +143,10 @@ def _audit(record, path=None, catalog=None):
         run = run_prepared(prepared, engine_params, min_klines=100)
     except InsufficientKlinesError as e:
         checks.append(_check("rerun", "skipped", reason=f"only {e.kline_count} bars locally"))
-        return result_audit.wrap(checks), {}
+        return result_audit.wrap(checks), {}, {}
     except Exception as e:   # 本地缺数据、代码在新引擎下跑不起来等：如实记下
         checks.append(_check("rerun", "failed", reason=f"{type(e).__name__}: {e}"[:200]))
-        return result_audit.wrap(checks), {}
+        return result_audit.wrap(checks), {}, {}
 
     audit = result_audit.audit_backtest(prepared, run, engine_params, strategy_code=code)
     checks.extend(audit["checks"])
@@ -163,5 +166,15 @@ def _audit(record, path=None, catalog=None):
     out = result_audit.wrap(checks)
     out["rerun"] = True
     # Backfill only when the saved preview, metrics and full trade list agree.
-    backfill = {k: fresh[k] for k in DRAWDOWN_WINDOW_KEYS if same and out["status"] != "failed" and k in fresh and k not in m}
-    return out, backfill
+    trusted = same and out["status"] != "failed"
+    backfill = {k: fresh[k] for k in DRAWDOWN_WINDOW_KEYS if trusted and k in fresh and k not in m}
+    # 旧记录没有买入持有序列：重跑和留档逐笔一致时，用这次重跑读入的同一份 K 线在留档的权益时点上补算。
+    # 末点还要和留档的 bh_return_pct 对得上（同一口径：首根开盘 → 各点收盘），对不上就不补。
+    extra = {}
+    if trusted and stored and not record.get("benchmark_series"):
+        bench = market.hold_series(prepared, [point[0] for point in stored], engine_params["initial_cash"])
+        last = bench[-1][1] if bench else None
+        bh = record.get("bh_return_pct")
+        if last is not None and (bh is None or result_audit._close(last, engine_params["initial_cash"] * (1 + bh / 100), rel=1e-9)):
+            extra["benchmark_series"] = bench
+    return out, backfill, extra

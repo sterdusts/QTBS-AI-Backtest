@@ -1,10 +1,10 @@
 import json
 import uuid
 
-from module.AI.api_config import LANGUAGE_DISPLAY_NAMES, clamp_score, make_client
+from module.AI.api_config import LANGUAGE_DISPLAY_NAMES, clamp_score, make_client, model_for
 
 
-REVIEW_MODEL = "deepseek-v4-pro"
+REVIEW_MODEL = "deepseek-v4-pro"   # 默认值；实际调用取设置页配置（model_for("review")）
 
 
 def _extract_json(text) -> dict:
@@ -136,6 +136,9 @@ match_score：
 - 是否把“平仓”误写成“反手”
 - 是否把“只做多/只做空/多空都做”理解错
 - 是否把用户的风控、过滤、止盈止损、仓位描述理解错
+- 描述里的仓位规则（按波动率定仓位、空单仓位减半、固定半仓等）必须在代码里有实现：v1 用
+  position_scale 列（0~1，开仓时生效、持仓期间数量不变），v2 用权重；只写注释说「交给引擎 /
+  资金管理处理」而没有实现的，等于漏掉用户条件，应扣分。杠杆倍数由运行配置执行，代码不乘杠杆不扣分
 - 若提供了行为检查事实，必须与描述交叉验证：运行失败、描述要求做空但行为显示从未做空、
   原始输出敞口与描述的仓位明显不符等矛盾，应显著扣分并在 match_summary 中指出
 - 「全程零交易」要结合策略回看期与合成数据长度判断：回看期接近数据长度、或策略依赖
@@ -180,7 +183,7 @@ def review_strategy_code_with_deepseek(
     )
 
     response = client.chat.completions.create(
-        model=REVIEW_MODEL,
+        model=model_for("review"),
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},

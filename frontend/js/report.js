@@ -1,10 +1,12 @@
 // 报告面板（图表终端）：指标 + 主图（框选区间统计）+ 底部停靠面板（成交 / 稳健性 / 代码与审查 / 参数）
 import { api } from "./api.js";
 import { loadRunModel } from "./runmodel.js";
+import { renderPortfolio } from "./portfolio.js";
+import { researchView } from "./research-view.js";
 import { createRunChart } from "./chart.js";
 import { buildInsights, INSIGHT_ICON, SHOWN_IN_KPIS } from "./insights.js";
 import { icon } from "./icons.js";
-import { toast, closePopover } from "./ui.js";
+import { toast, closePopover, popover } from "./ui.js";
 import { auditBadge, auditBanner, auditNote, openAuditDetails } from "./audit.js";
 import { t } from "./i18n.js";
 import {
@@ -39,12 +41,18 @@ export async function renderReport(el, runId, opts = {}) {
   const multi = symbols.length > 1;
   const m = run.metrics || {}, p = run.params || {};
   const trades = run.trades || [];
+  const fills = run.fills || [];
+  const portfolio = run.portfolio;
+  const research = researchView(run);
+  let disposePortfolio = null;
   const hasFiles = Boolean(run.artifacts?.length || run.notes || run.data_sources?.length);
   // 只有研究记录、没有任何指标和权益的外部条目：不摆一排「—」和空图，直接看来源文件
   const evidenceOnly = Boolean(run.external) && (run.kind === "evidence" || (hasFiles && !equity.length && !Object.values(m).some(isNum)));
-  const state = { tab: opts.tab || (evidenceOnly ? "files" : "trades"), filter: "all", sort: { key: "idx", dir: 1 }, range: null, selectMode: false, log: true, active: null, editing: false };
+  const defaultTab = evidenceOnly ? "files" : !trades.length && fills.length ? "fills" : "trades";
+  const state = { tab: opts.tab || defaultTab, filter: "all", sort: { key: "idx", dir: 1 }, range: null, selectMode: false, log: true, active: null, editing: false };
   let destroyed = false, pollTimer = null;
-  const actualRange = p.actual_start && p.actual_end ? String(p.actual_start).slice(0, 10) + " → " + String(p.actual_end).slice(0, 10) : "";
+  const start = parseTime(p.actual_start), end = parseTime(p.actual_end);
+  const actualRange = start != null && end != null ? fmtDate(start) + " → " + fmtDate(end) : "";
   // 成本设置：报告头部写明这次回测用的手续费率和滑点；悬停可看整段实际付出的金额（服务端按完整成交明细合计）
   const pctText = (v) => (isNum(v) ? `${+v}%` : "—");
   const costTotals = run.cost_totals || null;
@@ -70,11 +78,14 @@ export async function renderReport(el, runId, opts = {}) {
     <div class="rp-head">
       <div class="rp-head-main">
         <div class="rp-title"><span class="t">${esc(run.title)}</span>${run.version != null ? `<span class="badge"${ranAt ? ` title="${esc(ranAt)}"` : ""}>v${run.version}</span>` : ""}${run.external ? "" : '<span class="rp-audit-slot"></span>'}
+          ${run.external_validation ? '<span class="badge ' + (run.external_validation.status === "failed" ? "danger" : "muted") +
+            '" title="' + esc(t("portfolio.externalTip")) + '">' + esc(t("portfolio.external." + run.external_validation.status)) + '</span>' : ""}
           ${isNum(run.review?.match_score) ? `<span class="badge ok" title="${esc(t("review.scoreTip"))}">${t("review.match", { n: Math.floor(run.review.match_score) })}</span>` : ""}</div>
         <div class="rp-meta">${run.external ? esc(sourceMeta || t(evidenceOnly ? "library.evidence" : "library.report")) + (hasCost ? " · " + costHtml(false) : "") : `${esc(p.symbol || "—")} · ${esc(p.timeframe || "—")} · <bdi dir="ltr">${esc(String(p.actual_start || "").slice(0, 10))} → ${esc(String(p.actual_end || "").slice(0, 10))}</bdi> · ${esc(p.leverage ?? "—")}x · ${t("rp.initial", { cash: fmtMoney(p.initial_cash) })}${posText} · ${costHtml(true)}`}${lineage}</div>
       </div>
       <div class="rp-actions">
         ${opts.onAsk ? `<button class="btn btn-sm rp-ask" data-act="ask" title="${esc(t("inq.askThisTip"))}">${icon("sparkles")}<span>${t("inq.askThis")}</span></button>` : ""}
+        ${opts.onCollapse ? `<button class="btn btn-ghost btn-sm icon-btn rp-collapse" data-act="collapse" title="${esc(t("layout.collapseReport"))}" aria-label="${esc(t("layout.collapseReport"))}">${icon("panelRight")}</button>` : ""}
         <button class="btn btn-ghost btn-sm icon-btn" data-act="focus" title="${esc(t(opts.focus ? "rp.unfocus" : "rp.focus"))}">${icon(opts.focus ? "minimize" : "maximize")}</button>
         <button class="btn btn-ghost btn-sm icon-btn" data-act="close" title="${esc(t("rp.close"))}">${icon("x")}</button>
       </div>
@@ -83,10 +94,13 @@ export async function renderReport(el, runId, opts = {}) {
       ${icon("alert")}<div class="rp-audit-t"><span>${esc(run.import_issues.join(" · "))}</span></div></div>` : ""}</div>
     <div class="range-banner" hidden></div>
     <div class="kpis"></div>
+    ${research?.summary || ""}
     <div class="rp-notes" hidden></div>
     <div class="rp-toolbar">
       <div class="seg seg-sm rp-presets" role="group">${PRESETS.map((pr) => `<button class="${pr.key === "all" ? "on" : ""}" data-preset="${pr.key}">${t(`rp.preset.${pr.key}`)}</button>`).join("")}</div>
       <div class="rp-tools">
+        <button class="btn btn-ghost btn-sm rp-compare" data-act="compare" aria-haspopup="menu" title="${esc(t("rp.compareTip"))}">${icon("compare")}<span data-compare-label></span>${icon("chevronDown")}</button>
+        <span class="sep"></span>
         <button class="btn btn-ghost btn-sm" data-act="select" title="${esc(t("rp.selectTip"))}">${icon("scan")}<span>${t("rp.select")}</span></button>
         <button class="btn btn-ghost btn-sm on" data-act="log" title="${esc(t("rp.logTip"))}">${t("rp.log")}</button>
         <button class="btn btn-ghost btn-sm icon-btn" data-act="fit" title="${esc(t("rp.fit"))}">${icon("reset")}</button>
@@ -100,6 +114,9 @@ export async function renderReport(el, runId, opts = {}) {
     <div class="dock">
       <div class="dock-tabs">
         ${evidenceOnly ? "" : `<button class="dock-tab" data-tab="trades">${t(run.contract_version === 2 ? "rp.tab.episodes" : "rp.tab.trades")} <span class="badge num">${m.trade_count ?? (run.external && !trades.length ? "—" : trades.length)}</span></button>
+        ${fills.length ? '<button class="dock-tab" data-tab="fills">' + t("portfolio.fills") + ' <span class="badge num">' +
+          esc(String(m.fill_count ?? fills.length)) + '</span></button>' : ""}
+        ${portfolio ? '<button class="dock-tab" data-tab="portfolio">' + icon("compare") + t("portfolio.tab") + '</button>' : ""}
         <button class="dock-tab" data-tab="robust">${icon("shield")}${t("rp.tab.robust")}<span data-robust-flag></span></button>
         <button class="dock-tab" data-tab="code">${icon("code")}${t("rp.tab.code")}</button>
         <button class="dock-tab" data-tab="params">${t("rp.tab.params")}</button>`}
@@ -158,13 +175,27 @@ export async function renderReport(el, runId, opts = {}) {
   if (canChart) {
     const initialCash = p.initial_cash || m.initial_cash || equity[0][1];
     const drawdown = run.drawdown_series;
-    const drawdownLabel = t(drawdown?.length ? "rp.envelopeDd" : "rp.closeDd");
+    const drawdownLabel = t(drawdown?.length && p.drawdown_basis === "intrabar_envelope" ? "rp.envelopeDd" :
+      drawdown?.length && p.drawdown_basis !== "close" ? "chart.drawdown" : "rp.closeDd");
     const onSelect = (from, to) => { setRange({ from, to }, "custom", false); toggleSelect(false); };
-    chart = multi
-      ? createRunChart(wrap, { lines: symbols.filter((s) => bars.get(s)?.length).map((s) => ({ symbol: s, bars: bars.get(s) })), equity, drawdown, drawdownLabel, trades, initialCash, onSelect })
-      : createRunChart(wrap, { bars: bars.get(symbols[0]) || [], equity, drawdown, drawdownLabel, trades, initialCash, onSelect });
-    const missing = symbols.filter((s) => !bars.get(s)?.length);
-    if (model.detachedPrices || model.approximatePrices || (missing.length && ((!run.external && !p.data_binding_version) || model.klineError))) {
+    const lines = portfolio ? Object.entries(portfolio.assets).map(([symbol, asset]) => ({ symbol, closes: asset.close }))
+      : multi ? symbols.filter((s) => bars.get(s)?.length).map((s) => ({ symbol: s, bars: bars.get(s) })) : undefined;
+    // 持有线优先用留档里和权益逐点对齐的序列（回测时用同一份 K 线算的；旧记录在核验重跑一致后补上），
+    // 没有时才在本地价格可信的情况下现算（deriveBenchmark）
+    const storedHold = (run.benchmark_series || []).filter(([, v]) => isNum(v));
+    const benchmark = portfolio?.benchmark_equity || (storedHold.length ? storedHold : undefined);
+    const benchmarkLabel = run.external && benchmark?.length ? String(p.benchmark_id) : t(multi ? "kpi.ewHold" : "kpi.hold");
+    // 组合：各标的实际仓位画成主图里的「仓位」格；十字光标移动时「组合」页的持仓构成跟着变
+    const exposures = portfolio ? Object.entries(portfolio.assets).map(([symbol, asset]) => ({ symbol, data: asset.exposure_pct || [] }))
+      .filter((x) => x.data.length) : undefined;
+    const onCrosshair = portfolio ? (tm) => disposePortfolio?.setTime?.(tm) : undefined;
+    chart = createRunChart(wrap, { lines, bars: bars.get(symbols[0]) || [], equity, drawdown, drawdownLabel,
+      trades, initialCash, onSelect, benchmark, benchmarkLabel, exposures, onCrosshair,
+      heldUnknownTimes: research?.times,
+      deriveBenchmark: !portfolio && !run.external && !model.detachedPrices && !model.approximatePrices &&
+        bars.size === symbols.length && isNum(model.bh) });
+    const missing = symbols.filter((s) => !bars.get(s)?.length && !portfolio?.assets[s]?.close.length);
+    if (model.detachedPrices || model.approximatePrices || (missing.length && (portfolio || (!run.external && !p.data_binding_version) || model.klineError))) {
       const note = $(".rp-note");
       note.hidden = false;
       const why = model.detachedPrices ? t("rp.detachedPrices") : model.approximatePrices ? t("rp.approximatePrices")
@@ -196,7 +227,9 @@ export async function renderReport(el, runId, opts = {}) {
     const keys = chart?.panes?.() || [];
     if (!box || keys.length < 2) return;
     $("[data-pane-sep]").hidden = false;
-    box.innerHTML = keys.map((k) => `<button class="${paneVis[k] !== false ? "on" : ""}" data-pane="${k}" aria-pressed="${paneVis[k] !== false}"><i></i>${t(`rp.pane.${k}`)}</button>`).join("");
+    // 多标的时第一格是各标的的归一化走势，不是 K 线
+    const label = (k) => t(k === "price" && (multi || portfolio) ? "rp.pane.prices" : `rp.pane.${k}`);
+    box.innerHTML = keys.map((k) => `<button class="${paneVis[k] !== false ? "on" : ""}" data-pane="${k}" aria-pressed="${paneVis[k] !== false}"><i></i>${label(k)}</button>`).join("");
   }
   function togglePane(k) {
     const keys = chart?.panes?.() || [];
@@ -211,6 +244,64 @@ export async function renderReport(el, runId, opts = {}) {
     if (Object.values(paneVis).includes(false)) chart.setPanes(paneVis);
     renderPaneToggles();
   }
+
+  // ---------- 权益格的对比对象：默认买入持有，也可以换成另一条策略 ----------
+  // 对齐：从两条权益都有值的第一个时点起，把对方按本策略当时的权益等比换算，之后两者的比值就是相对表现；
+  // 买入持有本身就和权益逐点对齐（留档的 benchmark_series），另一条策略按「此刻或之前最近一点」取值
+  const holdName = t(multi ? "kpi.ewHold" : "kpi.hold");
+  let compare = null;   // null = 买入持有；否则 { id, name }
+  function renderCompareLabel() {
+    const label = $("[data-compare-label]");
+    if (label) label.textContent = t("rp.compareWith", { name: compare ? compare.name : holdName });
+  }
+  const asOf = (series, tm) => { const i = floorAt(series.map((x) => x[0]), tm); return series[Math.max(0, i)]?.[1]; };
+  async function useCompare(id) {
+    closePopover();
+    if (!chart?.setBenchmark) return;
+    if (!id) { compare = null; chart.setBenchmark(null); renderCompareLabel(); return; }
+    try {
+      const other = await api.run(id);
+      const theirs = (other.equity_series || []).filter(([, v]) => isNum(v));
+      if (destroyed) return;
+      if (!theirs.length || !equity.length) { toast(t("rp.compareEmpty")); return; }
+      const start = Math.max(equity[0][0], theirs[0][0]), end = equity[equity.length - 1][0];
+      const a = asOf(equity, start), b = asOf(theirs, start);
+      if (!(start < end) || !isNum(a) || !isNum(b) || b <= 0) { toast(t("rp.compareEmpty")); return; }
+      const points = theirs.filter(([tm]) => tm >= start && tm <= end).map(([tm, v]) => [tm, (v * a) / b]);
+      if (points[0]?.[0] !== start) points.unshift([start, a]);
+      compare = { id, name: `${other.title}${other.version != null ? ` · v${other.version}` : ""}` };
+      chart.setBenchmark(points, { name: compare.name });
+      renderCompareLabel();
+    } catch (err) { if (!destroyed) toast(err.message); }
+  }
+  async function openCompareMenu(anchor) {
+    let list = [];
+    try { list = (await api.runs()).runs || []; } catch (err) { toast(err.message); return; }
+    if (destroyed) return;
+    const t0 = equity[0]?.[0], t1 = equity[equity.length - 1]?.[0];
+    const overlaps = (r) => { const a = parseTime(r.start), b = parseTime(r.end); return a != null && b != null && a < t1 && b > t0; };
+    const cands = list.filter((r) => r.id !== run.id && r.has_detail && overlaps(r));
+    const item = (r) => {
+      const ret = fmtReturn(r.total_return_pct);
+      return `<button class="menu-item${compare?.id === r.id ? " on" : ""}" role="menuitemradio" aria-checked="${compare?.id === r.id}" data-cmp="${esc(r.id)}">${icon("trend")}
+        <span>${esc(r.title)}${r.version != null ? ` · v${r.version}` : ""}<small><bdi dir="ltr">${esc(String(r.symbol || ""))} · ${esc(String(r.start || "").slice(0, 10))} → ${esc(String(r.end || "").slice(0, 10))}</bdi> · ${esc(ret.main)}</small></span></button>`;
+    };
+    const same = cands.filter((r) => r.thread && r.thread === run.thread), others = cands.filter((r) => !r.thread || r.thread !== run.thread);
+    const hold = chart.hasHold();
+    const html = `<div class="menu cmp-menu" role="menu">
+      <button class="menu-item${!compare ? " on" : ""}" role="menuitemradio" aria-checked="${!compare}" data-cmp=""${hold ? "" : " disabled"}>${icon("candles")}
+        <span>${esc(holdName)}<small>${esc(t(hold ? "rp.compareHoldSub" : "rp.compareNoHold"))}</small></span></button>
+      ${same.length ? `<div class="menu-head">${esc(t("rp.compareSame"))}</div>${same.map(item).join("")}` : ""}
+      ${others.length ? `<div class="menu-head">${esc(t("rp.compareOther"))}</div>${others.slice(0, 40).map(item).join("")}` : ""}
+      ${cands.length ? "" : `<div class="menu-note">${esc(t("rp.compareNone"))}</div>`}
+    </div>`;
+    popover(anchor, html, (pop) => pop.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-cmp]");
+      if (b && !b.disabled) useCompare(b.dataset.cmp);
+    }), { cls: "popover-menu cmp-pop", align: "end" });
+  }
+  renderCompareLabel();
+  if (!chart?.setBenchmark) $('[data-act="compare"]')?.setAttribute("hidden", "");
 
   // ---------- 区间统计 ----------
   const eqT = equity.map((e) => e[0]);
@@ -293,7 +384,7 @@ export async function renderReport(el, runId, opts = {}) {
   // 副标题在窄格里会被省略号截断（如回撤起止日期），悬停时给出全文
   const plain = (html) => String(html).replace(/<[^>]*>/g, "").replace(/&nbsp;/g, " ").trim();
   const kpi = (k, v, s = "", cls = "", attrs = "") => `<div class="kpi${attrs ? " kpi-act" : ""}"${attrs ? " " + attrs : ""}><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="s"${s ? ` title="${esc(plain(s))}"` : ""}>${s || "&nbsp;"}</div></div>`;
-  const holdLabel = t(multi ? "kpi.ewHold" : "kpi.hold");
+  const holdLabel = run.external && p.benchmark_id ? esc(String(p.benchmark_id)) : t(multi && !run.external ? "kpi.ewHold" : "kpi.hold");
   const ddSpan = (w) => `<bdi dir="ltr">${fmtDate(w.from)} → ${fmtDate(w.to)}</bdi>`;
 
   function renderDrawdownKpis() {
@@ -401,12 +492,22 @@ export async function renderReport(el, runId, opts = {}) {
   };
 
   function renderTrades() {
+    if (!trades.length) {
+      dockTools.innerHTML = "";
+      const emptyKey = run.contract_version === 2
+        ? (m.trade_count === 0 ? "rp.noEpisodes" : "rp.missingEpisodes")
+        : fills.length ? "rp.missingTradeSummary"
+          : run.external && m.trade_count !== 0 ? "library.noTradeDetails" : "rp.noTrades";
+      const action = fills.length ? '<button class="btn btn-sm" type="button" data-tab="fills">' +
+        t("rp.openFills", { n: m.fill_count ?? fills.length }) + '</button>' : "";
+      dockBody.innerHTML = '<div class="empty"><p>' + t(emptyKey) + '</p>' + action + '</div>';
+      return;
+    }
     const rows = visibleTrades();
     const capped = (m.trade_count ?? 0) > trades.length ? ` ${t("rp.capped", { n: trades.length })}` : "";
     dockTools.innerHTML = `
       <span class="num">${t("rp.tradesN", { n: rows.length, total: trades.length })}${capped}</span>
       <div class="seg">${["all", "win", "loss"].map((k) => `<button data-filter="${k}" class="${state.filter === k ? "on" : ""}">${t(`rp.filter.${k}`)}</button>`).join("")}</div>`;
-    if (!trades.length) { dockBody.innerHTML = `<div class="empty">${t(run.external && m.trade_count !== 0 ? "library.noTradeDetails" : "rp.noTrades")}</div>`; return; }
     dockBody.innerHTML = `<table class="tbl"><thead><tr>
         ${th("#", "idx")}${multi ? `<th>${t("tr.symbol")}</th>` : ""}<th>${t("tr.side")}</th>${th(t("tr.entry"), "entry")}<th class="r">${t("tr.entryPx")}</th>${th(t("tr.exit"), "exit")}<th class="r">${t("tr.exitPx")}</th>
         ${th(t("tr.notional"), "notional", "r")}${th(t("tr.pnl"), "pnl", "r")}${th(t("tr.pct"), "pct", "r")}<th>${t("tr.reason")}</th>${th(t("tr.hold"), "hold", "r")}
@@ -592,19 +693,41 @@ export async function renderReport(el, runId, opts = {}) {
     const metrics = Object.entries(run.research_metrics || {}).map(([name, value]) =>
       "<dt>" + esc(t("library.metric." + name)) + "</dt><dd>" +
       esc(name === "max_drawdown_bound" && isNum(value) ? fmtPct(value * 100, 2) : String(value)) + "</dd>").join("");
-    dockBody.innerHTML = '<div class="dock-pad library-files">' +
+    dockBody.innerHTML = '<div class="dock-pad library-files">' + (research?.details || '') +
       (run.source_path ? '<p class="muted" dir="ltr">' + esc(run.source_path) + '</p>' : '') +
       (files ? '<ul class="library-file-links">' + files + '</ul>' : '') +
       (sources ? '<h4>' + t("dataLib.title") + '</h4><ul class="library-file-links">' + sources + '</ul>' : '') +
       (run.import_issues?.length ? '<p role="alert">' + esc(run.import_issues.join(" · ")) + '</p>' : '') +
       (metrics ? '<dl class="kv">' + metrics + '</dl>' : '') +
       (run.notes_html ? '<article class="prompt-pre library-note markdown-note">' + run.notes_html + '</article>'
-        : run.notes ? '<pre class="prompt-pre library-note">' + esc(run.notes) + '</pre>' : '') + '</div>';
+        : run.notes ? '<pre class="prompt-pre library-note">' + esc(run.notes) + '</pre>' : '') +
+      (run.json_preview ? '<details class="library-note"' + (run.notes ? '' : ' open') + ' data-json-preview><summary>' +
+        t("library.jsonPreview") + '</summary><pre class="code-block" dir="ltr">' + esc(run.json_preview) + '</pre></details>' : '') + '</div>';
+  }
+
+  function renderFills() {
+    dockTools.innerHTML = "";
+    const capped = m.fill_count > fills.length ? '<p class="muted">' + t("rp.capped", { n: fills.length }) + '</p>' : "";
+    const headings = ["portfolio.fillTime", "tr.symbol", "tr.side", "portfolio.fillQty", "portfolio.fillPrice", "cfg.fee"];
+    const rows = fills.map(f => '<tr><td>' + esc(fmtTime(parseTime(f.time)) || "—") + '</td><td>' + esc(f.symbol) +
+      '</td><td>' + t(f.side === "buy" ? "portfolio.buy" : "portfolio.sell") +
+      '</td><td class="num">' + fmtNum(f.qty, 6) +
+      '</td><td class="num">' + fmtNum(f.price, 8) + '</td><td class="num">' + esc(money(f.fee)) + '</td></tr>');
+    dockBody.innerHTML = '<div class="dock-pad portfolio-scroll">' + capped + '<table class="tbl"><thead><tr>' +
+      headings.map(k => '<th scope="col">' + t(k) + '</th>').join("") +
+      '</tr></thead><tbody>' + rows.join("") + '</tbody></table></div>';
   }
 
   function renderDock() {
+    disposePortfolio?.();
+    disposePortfolio = null;
     el.querySelectorAll(".dock-tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === state.tab));
-    ({ trades: renderTrades, robust: renderRobust, code: renderCode, params: renderParams, files: renderFiles }[state.tab] || renderTrades)();
+    if (state.tab === "portfolio" && portfolio) {
+      dockTools.innerHTML = "";
+      disposePortfolio = renderPortfolio(dockBody, portfolio, p.currency || (!run.external ? "USDT" : ""));
+      return;
+    }
+    ({ trades: renderTrades, fills: renderFills, robust: renderRobust, code: renderCode, params: renderParams, files: renderFiles }[state.tab] || renderTrades)();
   }
 
   // ---------- 稳健性还在算：轮询进度直到算完 ----------
@@ -652,7 +775,10 @@ export async function renderReport(el, runId, opts = {}) {
     }
     switch (tg.dataset.act) {
       case "mdd": return toggleDrawdown();
+      case "research-date": return chart?.focusDate(+tg.dataset.time);
       case "close": return opts.onClose?.();
+      case "collapse": return opts.onCollapse?.();
+      case "compare": return openCompareMenu(tg);
       case "ask": return opts.onAsk?.();
       case "audit": return run.audit ? openAuditDetails(tg, run.audit, { onRecheck: runAudit }) : runAudit();
       case "audit-run": return runAudit();
@@ -710,7 +836,7 @@ export async function renderReport(el, runId, opts = {}) {
     run,
     destroy() {
       if (destroyed) return;
-      destroyed = true; clearTimeout(pollTimer); chart?.destroy(); document.removeEventListener("keydown", onKey);
+      destroyed = true; clearTimeout(pollTimer); disposePortfolio?.(); chart?.destroy(); document.removeEventListener("keydown", onKey);
     },
     setRange: (key) => applyPreset(key),
     getRange: () => (state.range ? { ...state.range } : null),

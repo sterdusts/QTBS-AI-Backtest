@@ -69,9 +69,7 @@ def _read_part(catalog, item, spans, target_step):
     return pd.concat(selected, ignore_index=True)
 
 
-def prepare_catalog_run(catalog, code, cfg, binding):
-    route_version, symbols = resolve_strategy_route(code, cfg["symbol"])
-    timeframe = cfg["timeframe"]
+def read_catalog_panel(catalog, symbols, timeframe, binding):
     step = interval_ms(timeframe)
     start, end = binding["start_ms"], binding["end_ms"]
     if not step or start % step or end % step:
@@ -91,9 +89,6 @@ def prepare_catalog_run(catalog, code, cfg, binding):
     if len(markets) != 1 or not markets.issubset({"spot", "perpetual"}):
         raise ValueError("内置回测使用同一市场类型的现货或线性永续 K 线。")
     market_type = markets.pop()
-    if market_type == "perpetual" and binding.get("funding") != "none":
-        raise ValueError("此入口的永续价格回放需明确传入 funding=none。需要资金费结算时可提交外部回测报告。")
-
     panels, used = {}, []
     for symbol in symbols:
         items = [item for item in sources.values() if item["key"]["symbol"] == symbol]
@@ -122,6 +117,15 @@ def prepare_catalog_run(catalog, code, cfg, binding):
         validate_backtest_frame(frame)
         panels[symbol] = frame
 
+    return panels, used, market_type
+
+
+def prepare_catalog_run(catalog, code, cfg, binding):
+    route_version, symbols = resolve_strategy_route(code, cfg["symbol"])
+    timeframe = cfg["timeframe"]
+    panels, used, market_type = read_catalog_panel(catalog, symbols, timeframe, binding)
+    if market_type == "perpetual" and binding.get("funding") != "none":
+        raise ValueError("此入口的永续价格回放需明确传入 funding=none。需要资金费结算时可提交外部回测报告。")
     return {
         "route_version": route_version, "route_symbols": symbols, "strategy_code": code,
         "timeframe": timeframe, "display_symbol": " + ".join(symbols), "price_market": market_type,
