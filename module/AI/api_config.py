@@ -7,9 +7,12 @@ DeepSeek 接入配置单源（生成器与审查器共用）。
 """
 
 import os
+import re
 
 from dotenv import load_dotenv
 from openai import OpenAI
+
+from module.modules.app_settings import model_for  # noqa: F401  各环节的模型名（设置页可改），AI 模块从这里取
 
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -47,6 +50,37 @@ def get_api_key() -> str:
 
 def make_client() -> OpenAI:
     return OpenAI(api_key=get_api_key(), base_url=DEEPSEEK_BASE_URL)
+
+
+_KEY_RE = re.compile(r"^[A-Za-z0-9_\-.]{8,200}$")
+
+
+def set_api_key(key: str) -> None:
+    """设置页「替换 API Key」：只改 .env 里 DEEPSEEK_API_KEY 这一行（没有就追加），其他行原样保留；
+    原子替换写入，并立即对当前进程生效（load_dotenv 默认不覆盖已有环境变量，所以要直接改 os.environ）。
+    Key 只写进本机文件，不回传给前端。"""
+    key = str(key or "").strip()
+    if not _KEY_RE.match(key):
+        raise ValueError("API Key 格式不对（只能是字母、数字和 - _ .，8 到 200 个字符）")
+    lines = []
+    try:
+        with open(ENV_PATH, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        pass
+    pattern = re.compile(r"^\s*(export\s+)?DEEPSEEK_API_KEY\s*=")
+    replaced = False
+    for i, line in enumerate(lines):
+        if pattern.match(line):
+            lines[i] = f"DEEPSEEK_API_KEY={key}"
+            replaced = True
+    if not replaced:
+        lines.append(f"DEEPSEEK_API_KEY={key}")
+    tmp = ENV_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, ENV_PATH)
+    os.environ["DEEPSEEK_API_KEY"] = key
 
 
 def clamp_score(value) -> float:

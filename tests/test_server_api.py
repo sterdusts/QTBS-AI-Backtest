@@ -552,3 +552,130 @@ def test_project_report_index_reuses_legacy_id_and_only_reads_project_relative_f
     assert client.get(report_path + "/files/equity").content == ledger.read_bytes()
     assert client.get(report_path + "/files/escape").status_code == 404
     assert len(client.get("/api/library/reports").json()["runs"]) == 1
+
+
+def test_on_demand_startup_and_explicit_auto_update(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr("server.app._enqueue_update", lambda: calls.append("queued"))
+    monkeypatch.setattr("server.app.fetch_queue.is_running", lambda: False)
+    monkeypatch.setattr(records, "compute_missing_benchmarks", lambda: None)
+    options = {"library_path": tmp_path / "library.json", "data_root": tmp_path / "catalog"}
+    headers = {"host": "127.0.0.1", "x-qtbs": "1"}
+    with TestClient(create_app(**options), headers=headers) as app:
+        assert app.get("/api/config").json()["auto_update_on_start"] is False
+        assert calls == []
+    with TestClient(create_app(start_background=True, **options), headers=headers) as app:
+        assert app.get("/api/config").json()["auto_update_on_start"] is True
+        assert calls == ["queued"]
+
+
+def test_publish_raw_research_reports_and_lock_each_phase(client, tmp_path):
+    alpha = tmp_path / "A98_example"
+    alpha.mkdir()
+    source = alpha / "results.json"
+    original = json.dumps({"id": "A98", "name": "Replay", "conditional": True, "qualified": False,
+                           "rejection_reasons": ["conditional return gate failed"], "results": {
+        "cycle": {"net_return": .04, "initial_equity": 1000, "final_equity": 1040,
+                  "unknown_held_days": 1, "unfilled_targets_missing_data": 3, "return_gate_pass": False},
+        "full": {"net_return": .07, "initial_equity": 1000, "final_equity": 1070,
+                 "unknown_held_days": 1, "unfilled_targets_missing_data": 5},
+    }}).encode()
+    source.write_bytes(original)
+    cycle = alpha / "cycle_equity.csv"
+    cycle.write_text("timestamp,equity,held_unknown\n1704067200,1000,False\n1704153600,1040,True\n", encoding="utf-8")
+    full = alpha / "full_equity.csv"
+    full.write_text("timestamp,equity\n1704067200,1000\n1704240000,1070\n", encoding="utf-8")
+
+    response = client.post("/api/agent/reports", json={"path": str(source)})
+    assert response.status_code == 201, response.text
+    published = response.json()
+    assert published["report_id"] == "full" and len(published["reports"]) == 2
+    assert client.post("/api/agent/reports", json={"path": str(source)}).json()["source_id"] == published["source_id"]
+    phase_routes = {item["report_id"]: item["report_api_url"] for item in published["reports"]}
+    detail = client.get(phase_routes["cycle"]).json()
+    assert detail["research"]["result_kind"] == "conditional_replay"
+    assert detail["research"]["qualified"] is False
+    assert detail["research"]["rejection_reasons"] == ["conditional return gate failed"]
+    assert detail["research_metrics"]["unfilled_targets_missing_data"] == 3
+    assert detail["research_coverage"]["held_unknown_times"] == [1704153600]
+    assert detail["total_return_pct"] == 4 and detail["equity_series"][-1][1] == 1040
+    assert detail["external_validation"]["status"] == "consistent"
+    assert source.read_bytes() == original
+
+    cycle.write_text("timestamp,equity\n1704067200,1000\n1704153600,2000\n", encoding="utf-8")
+    changed = client.get(phase_routes["cycle"]).json()
+    assert changed["external_validation"]["status"] == "failed" and not changed["metrics"] and not changed["equity_series"]
+    other = client.get(phase_routes["full"]).json()
+    assert other["total_return_pct"] == pytest.approx(7)
+    assert other["research_metrics"]["unfilled_targets_missing_data"] == 5
+    assert other["research_metrics"]["unknown_held_days"] == 1
+    assert "research_coverage" not in other
+
+
+def test_publish_unknown_study_json_as_evidence_without_guessing_returns(client, tmp_path):
+    path = tmp_path / "diagnostic.json"
+    path.write_text(json.dumps({"name": "Event count only", "status": "Coverage unclear", "return": 82,
+                                "annualized": 1.2, "record_version": "research-tool-v3"}), encoding="utf-8")
+    response = client.post("/api/agent/reports", json={"path": str(path)})
+    assert response.status_code == 201, response.text
+    result = client.get(response.json()["report_api_url"]).json()
+    assert result["kind"] == "evidence" and result["summary_text"] == "Coverage unclear"
+    assert result["total_return_pct"] is None and not result["equity_series"]
+    assert '"return": 82' in result["json_preview"]
+    assert client.get(result["artifacts"][0]["url"]).content == path.read_bytes()
+
+
+def test_publish_unversioned_structured_results_and_fill_only_account(client, tmp_path):
+    path = tmp_path / "result.json"
+    fills = tmp_path / "fills.json"
+    fills.write_text(json.dumps([{"symbol": "BTCUSDT", "time": 1704067200, "side": "buy",
+                                   "price": 100., "raw_price": 100., "qty": 1, "fee": .1}]), encoding="utf-8")
+    payload = {"title": "External", "params": {"symbol": "BTCUSDT", "initial_cash": 100},
+               "metrics": {"final_equity": 103, "total_return_pct": 3, "fill_count": 1},
+               "equity_series": [[1704067200, 100], [1704067260, 103]], "artifacts": {"fills": "fills.json"}}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    response = client.post("/api/agent/reports", json={"path": str(path)})
+    assert response.status_code == 201, response.text
+    result = client.get(response.json()["report_api_url"]).json()
+    assert result["fills"][0]["qty"] == 1 and result["total_return_pct"] == 3
+    assert not result["trades"] and result["cost_totals"]["basis"] == "fills"
+    assert "record_version" not in json.loads(path.read_text(encoding="utf-8"))
+
+    other = tmp_path / "contradiction.json"
+    payload["metrics"]["final_equity"] = 200
+    other.write_text(json.dumps(payload), encoding="utf-8")
+    assert client.post("/api/agent/reports", json={"path": str(other)}).status_code == 400
+
+def test_archived_research_only_enriches_from_matching_original_window(tmp_path):
+    from server.record_import import ReportFile, report_detail
+
+    original = tmp_path / "original.json"
+    original.write_text(json.dumps({"id": "A98", "qualified": False, "rejection_reasons": ["insufficient"],
+                                    "results": {
+        "cycle": {"net_return": .04, "final_equity": 1040, "unfilled_targets_missing_data": 3},
+        "full": {"net_return": .07, "final_equity": 1070, "unfilled_targets_missing_data": 5},
+    }}), encoding="utf-8")
+    equity = tmp_path / "equity.csv"
+    equity.write_text("timestamp,equity,held_unknown\n1704067200,1000,True\n1704153600,1040,False\n",
+                      encoding="utf-8")
+    archive = tmp_path / "archive.json"
+    manifest = {"record_version": "qtbs-report-v1", "title": "Phase",
+                "params": {"initial_cash": 1000},
+                "metrics": {"total_return_pct": 4, "final_equity": 1040},
+                "research": {"mechanism_id": "A98", "phase": "cycle", "result_kind": "conditional_replay"},
+                "research_metrics": {"unknown_held_days": 1},
+                "project_artifacts": {"equity": equity.name, "original_result": original.name}}
+    archive.write_text(json.dumps(manifest), encoding="utf-8")
+    entry = ReportFile(archive, "Phase", "report", project_root=tmp_path)
+    detail = report_detail(entry, "cycle")
+    assert detail["research"]["qualified"] is False
+    assert detail["research_metrics"]["unfilled_targets_missing_data"] == 3
+    assert detail["research_coverage"]["held_unknown_times"] == [1704067200]
+
+    manifest["research"]["phase"] = "full"
+    manifest["research_metrics"]["unknown_held_days"] = 2
+    archive.write_text(json.dumps(manifest), encoding="utf-8")
+    detail = report_detail(entry, "cycle")
+    assert "unfilled_targets_missing_data" not in detail["research_metrics"]
+    assert "research_coverage" not in detail
+    assert any("计数不一致" in item for item in detail["import_issues"])

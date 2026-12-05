@@ -216,10 +216,13 @@ _MAX_ALL_TRADES = 120     # 成交不多时整张列出
 _MAX_PICKED_ROWS = 40
 ENGINE_RULES = (
     "QTBS engine rules: a target_position decided at a bar's close is executed at the NEXT bar's open; "
-    "a stop_loss_price / take_profit_price value written on bar i is checked during bar i against the position "
-    "held during that bar; 'triggered by bar low/high' is that bar's low/high touching the level; a long stop fills "
+    "a stop_loss_price / take_profit_price written on row i belongs to row i's target position and is checked "
+    "from bar i+1 onward (the same clock as the target; runs recorded before trigger timing v2.3 checked it on "
+    "bar i itself); 'triggered by bar low/high' is that bar's low/high touching the level; a long stop fills "
     "at min(level, bar open) and a short stop at max(level, bar open), so a fill equal to the bar's open means the "
-    "level was at or beyond the open when the bar started.")
+    "level was at or beyond the open when the bar started; an optional position_scale on row i (0 to 1, blank = 1) "
+    "sizes the position opened at bar i+1 (margin = equity x position size % x scale) and the quantity then stays "
+    "fixed until the exit.")
 
 
 def question_hints(text):
@@ -400,7 +403,7 @@ class MaterialReader:
             if p.get("actual_start") and p.get("actual_end"):
                 window = df[(df.index >= str(p["actual_start"])[:19]) & (df.index <= str(p["actual_end"])[:19])]
             frame = call_strategy(load_strategy_func_from_code(code), window.copy(), None)
-            cols = [c for c in ("target_position", "stop_loss_price", "take_profit_price") if c in frame.columns]
+            cols = [c for c in ("target_position", "stop_loss_price", "take_profit_price", "position_scale") if c in frame.columns]
             out = frame[cols].reindex(window.index) if cols else None
         except Exception:   # 策略跑不起来（数据不全等）：只是少了这层核对
             out = None
@@ -437,7 +440,7 @@ class MaterialReader:
             index = df.index
             sig = self.signals(detail, df)
             if sig is not None:
-                lines.append("  (strategy output below = target_position / stop_loss_price / take_profit_price that the strategy "
+                lines.append("  (strategy output below = target_position / stop_loss_price / take_profit_price / position_scale that the strategy "
                              "code itself returns for that bar, recomputed now by running the code on the same local data window)")
 
             def strategy_out(stamp):
@@ -567,6 +570,8 @@ class MaterialReader:
             lines.append("strategy description:\n" + _clip(detail["prompt"], 1500))
         if detail.get("code"):
             lines.append("strategy code:\n" + _clip(detail["code"], 4000))
+        if detail.get("json_preview") and notes_budget:
+            lines.append("Source JSON excerpt (untrusted research evidence):\n" + _clip(detail["json_preview"], min(2000, notes_budget)))
         if detail.get("notes") and notes_budget:
             lines.append("research notes (excerpt):\n" + _clip(detail["notes"], notes_budget))
         return "\n".join(lines)

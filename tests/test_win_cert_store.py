@@ -18,13 +18,18 @@ def _real_roots(n):
     for cert, enc, trust in ssl.enum_certificates("ROOT"):
         if enc != "x509_asn" or not (trust is True or ssl.Purpose.SERVER_AUTH.oid in trust):
             continue
+        if cert in out:
+            continue
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         try:
-            ctx.load_verify_locations(cadata=cert)
+            ctx.load_verify_locations(cadata=b"".join([*out, cert]))
         except ssl.SSLError:
             continue
-        if cert not in out:
-            out.append(cert)
+        # Successfully loading a certificate does not make it a distinct CA.
+        # Machine stores can contain trusted leaf certificates and aliases.
+        if ctx.cert_store_stats()["x509_ca"] != len(out) + 1:
+            continue
+        out.append(cert)
         if len(out) == n:
             return out
     pytest.skip("系统根证书库里可用证书不足")

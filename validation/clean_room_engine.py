@@ -43,6 +43,7 @@ def run_single_reference(
     funding_rates=None,
     stop_prices=None,
     take_prices=None,
+    position_scales=None,
 ):
     """Clean-room implementation of the single-asset target-state contract."""
 
@@ -60,6 +61,10 @@ def run_single_reference(
     # position and is checked from bar i + 1 (same clock as the target).
     stops = np.concatenate(([np.nan], _as_array(stop_prices, n, np.nan)[:-1])) if n else np.empty(0)
     takes = np.concatenate(([np.nan], _as_array(take_prices, n, np.nan)[:-1])) if n else np.empty(0)
+    # Contract v2.4: row i's position_scale sizes the position opened at bar
+    # i + 1 open (margin = equity * position_size * scale); NaN means 1.
+    scales = _as_array(position_scales, n, np.nan)
+    scales = np.where(np.isnan(scales), 1.0, scales)
 
     cash = float(initial_cash)
     qty = 0.0
@@ -77,14 +82,14 @@ def run_single_reference(
     def equity_at(price):
         return cash + qty * (price - entry_fill)
 
-    def open_position(side, raw_price, ts):
+    def open_position(side, raw_price, ts, scale):
         nonlocal cash, qty, entry_fill, entry_raw, entry_time
         nonlocal entry_equity, entry_open_fee, position_funding
         if cash <= 0 or side == 0:
             return
         fill = raw_price * (1 + slippage) if side > 0 else raw_price * (1 - slippage)
         equity_before = cash
-        notional = equity_before * position_size * leverage
+        notional = equity_before * position_size * scale * leverage
         if notional <= 0:
             return
         fee = notional * fee_rate
@@ -220,7 +225,7 @@ def run_single_reference(
                 "liquidated": False,
             })
             if i + 1 < n and target[i] != 0:
-                open_position(target[i], o[i + 1], frame.index[i + 1])
+                open_position(target[i], o[i + 1], frame.index[i + 1], scales[i])
             continue
 
         curve.append({
@@ -238,7 +243,7 @@ def run_single_reference(
         if current:
             close_position(o[i + 1], frame.index[i + 1], "signal")
         if desired:
-            open_position(desired, o[i + 1], frame.index[i + 1])
+            open_position(desired, o[i + 1], frame.index[i + 1], scales[i])
 
     if qty != 0:
         equity_after = equity_at(c[-1])
@@ -286,42 +291,48 @@ def run_portfolio_reference(
 
     symbols = list(data)
     index = next(iter(data.values())).index
-    weights = raw_weights.reindex(index=index, columns=symbols).ffill().fillna(0.0)
-    weights = weights.apply(pd.to_numeric, errors="coerce").fillna(0.0).clip(-1, 1)
+    supplied = raw_weights[symbols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    weights = supplied.reindex(index).ffill().fillna(0.0).clip(-1, 1)
     gross = weights.abs().sum(axis=1)
     over = gross > 1
     weights.loc[over] = weights.loc[over].div(gross[over], axis=0)
     weights *= position_size
 
     opens = {s: data[s]["open"].to_numpy(dtype=float) for s in symbols}
-    closes = {s: data[s]["close"].to_numpy(dtype=float) for s in symbols}
+    previous_close = {s: data[s]["close"].ffill().to_numpy(dtype=float) for s in symbols}
     cash = float(initial_cash)
     qty = {s: 0.0 for s in symbols}
     avg = {s: None for s in symbols}
-    curve = []
-    fills = 0
+    curve, exposure, fills = [], [], []
 
-    def execute(s, target_qty, raw):
-        nonlocal cash, fills
+    def execute(s, i, target_qty, raw):
+        nonlocal cash
         delta = target_qty - qty[s]
         if abs(delta) * raw < 1e-12:
             return
-        fill = raw * (1 + slippage) if delta > 0 else raw * (1 - slippage)
+        buy = delta > 0
+        fill = raw * (1 + slippage if buy else 1 - slippage)
+        side = "buy" if buy else "sell"
         remaining = delta
+
+        def log(action, amount, realized):
+            fills.append({"time": str(index[i]), "symbol": s, "side": side, "action": action,
+                          "qty": amount, "price": fill, "raw_price": raw, "fee": amount * fill * fee_rate,
+                          "realized_pnl": realized})
 
         if qty[s] and (delta > 0) != (qty[s] > 0):
             full = abs(delta) >= abs(qty[s])
             closing = -qty[s] if full else delta
             amount = abs(closing)
             direction = 1 if qty[s] > 0 else -1
-            cash += amount * (fill - avg[s]) * direction
-            cash -= amount * fill * fee_rate
+            realized = amount * (fill - avg[s]) * direction
+            cash += realized - amount * fill * fee_rate
             qty[s] += closing
             if abs(qty[s]) < 1e-12:
                 qty[s] = 0.0
                 avg[s] = None
             remaining -= closing
-            fills += 1
+            log("close", amount, realized)
 
         if abs(remaining) * raw >= 1e-12:
             cash -= abs(remaining) * fill * fee_rate
@@ -332,26 +343,30 @@ def run_portfolio_reference(
                 total = abs(qty[s]) + abs(remaining)
                 avg[s] = (abs(qty[s]) * avg[s] + abs(remaining) * fill) / total
                 qty[s] += remaining
-            fills += 1
+            log("open", abs(remaining), 0.0)
 
-    for i, _ in enumerate(index):
-        equity = cash + sum(
-            qty[s] * (closes[s][i] - avg[s]) for s in symbols if qty[s] != 0
-        )
+    for i, timestamp in enumerate(index):
+        mark = {s: previous_close[s][i] for s in symbols}
+        equity = cash + sum(qty[s] * (mark[s] - avg[s]) for s in symbols if qty[s] != 0)
         curve.append(equity)
+        exposure.append({"time": str(timestamp), **{
+            s: 0.0 if qty[s] == 0 else qty[s] * mark[s] / equity if equity > 0 else None for s in symbols
+        }})
         if i + 1 >= len(index):
             break
         for s in symbols:
             target_w = float(weights[s].iloc[i])
             raw_open = opens[s][i + 1]
+            if np.isnan(raw_open):
+                continue
             if target_w == 0:
                 if qty[s] != 0:
-                    execute(s, 0.0, raw_open)
+                    execute(s, i + 1, 0.0, raw_open)
                 continue
             if equity <= 0:
                 continue
             if qty[s] != 0:
-                current_w = qty[s] * closes[s][i] / (equity * leverage)
+                current_w = qty[s] * mark[s] / (equity * leverage)
                 if abs(target_w - current_w) <= rebalance_threshold:
                     continue
             target_notional = target_w * equity * leverage
@@ -360,11 +375,12 @@ def run_portfolio_reference(
             target_qty = target_notional / expected_fill
             if (target_qty - qty[s]) * provisional <= 0:
                 continue
-            execute(s, target_qty, raw_open)
+            execute(s, i + 1, target_qty, raw_open)
 
     return {
         "equity_close": np.asarray(curve, dtype=float),
         "final_equity": float(curve[-1] if curve else initial_cash),
-        "fill_count": fills,
+        "fill_count": len(fills),
+        "fills": fills, "exposure_curve": exposure,
         "weights": weights,
     }

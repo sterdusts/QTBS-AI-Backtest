@@ -86,3 +86,34 @@ def klines(symbol: str, timeframe: str, start: str | None, end: str | None, mark
     return {"symbol": symbol, "timeframe": timeframe, "market": market, "sampled_every": step,
             "fields": ["t", "o", "h", "l", "c", "v"], "bars": bars, "price_fingerprint": revision,
             "input_bar_count": len(df)}
+
+
+def hold_series(prepared: dict, times: list, initial_cash: float) -> list:
+    """同区间买入持有的权益序列，和权益序列逐点对齐：[[unix 秒, 权益 | None], ...]。
+
+    每个时点 = 初始资金 × 各标的「本根收盘 / 首根开盘」的等权平均，首根 = times[0] 所在那根。
+    口径与 bh_return_pct（首根开盘 → 末根收盘）一致，末点正好等于 初始资金 × (1 + bh%)。
+    用的是回测引擎这次实际读入的 K 线（prepared），不是之后再读一遍本地文件，所以不会和这次回测错位。
+    某个时点有标的缺价时该点记 None，长度始终和 times 相同（降采样时两条序列取同样的下标）。"""
+    if not times or not initial_cash:
+        return []
+    frames = list(prepared["data"].values()) if prepared.get("route_version") == 2 else [prepared["df"]]
+    first = int(times[0])
+    columns = []
+    for frame in frames:
+        index = frame.index
+        if index.tz is not None:
+            index = index.tz_convert("UTC").tz_localize(None)
+        seconds = index.as_unit("ns").asi8 // 1_000_000_000
+        opens = frame["open"].to_numpy(dtype=float)
+        closes = frame["close"].to_numpy(dtype=float)
+        at = np.flatnonzero(seconds >= first)
+        if not len(at) or int(seconds[at[0]]) != first or not np.isfinite(opens[at[0]]) or opens[at[0]] <= 0:
+            return []
+        base = opens[at[0]]
+        columns.append({int(t): c / base for t, c in zip(seconds[at], closes[at]) if np.isfinite(c)})
+    out = []
+    for t in times:
+        values = [column.get(int(t)) for column in columns]
+        out.append([int(t), float(initial_cash) * sum(values) / len(values) if all(v is not None for v in values) else None])
+    return out

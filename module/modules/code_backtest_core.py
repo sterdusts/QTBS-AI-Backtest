@@ -121,6 +121,8 @@ class CodeBacktestCore:
         # ⇒ bit-level 退化为无触发（金样例零影响硬门槛）。
         _strat_stop = df["stop_loss_price"] if "stop_loss_price" in df.columns else None
         _strat_take = df["take_profit_price"] if "take_profit_price" in df.columns else None
+        # 开仓仓位系数（契约 v2.4，§5.2）：可选列 position_scale ∈ (0, 1]，同样要在重对齐前捕获
+        _strat_scale = df["position_scale"] if "position_scale" in df.columns else None
 
         strategy_index = df.index
         if strategy_index.intersection(input_index).empty:
@@ -187,6 +189,19 @@ class CodeBacktestCore:
             stop_arr = np.concatenate(([np.nan], stop_arr[:-1]))
         if take_arr is not None:
             take_arr = np.concatenate(([np.nan], take_arr[:-1]))
+
+        # 开仓仓位系数（契约 v2.4，§5.2）：第 i 行的 position_scale 属于第 i 行目标仓位，只在第 i+1 根
+        # 开盘【开仓】那一刻生效：保证金 = 权益 × 仓位比例 × 系数，持仓期间数量不变（v1 仍是全开 / 全平 /
+        # 反手，不做部分加减仓）。用于「按波动率 / 信号强度定每笔仓位、空单减半」这类开仓时定量的规则。
+        # NaN = 1（满额），逐根独立、不 ffill（与触发价同理：缺行不该把别的行的系数延续过来）。
+        # 列不存在 ⇒ None ⇒ 系数恒为 1.0，逐根 bit-level 与旧行为一致（x × 1.0 == x）。
+        scale_arr = None
+        if _strat_scale is not None:
+            scale_arr = pd.to_numeric(_strat_scale.reindex(input_index), errors="coerce").to_numpy(dtype=float)
+            bad = (~np.isnan(scale_arr)) & ((~np.isfinite(scale_arr)) | (scale_arr <= 0) | (scale_arr > 1))
+            if bad.any():
+                raise ValueError("position_scale 只能是 (0, 1] 之间的数或 NaN（NaN = 满额）")
+            scale_arr = np.where(np.isnan(scale_arr), 1.0, scale_arr)
 
         cash = self.initial_cash
 
@@ -431,6 +446,7 @@ class CodeBacktestCore:
                             side=current_target,
                             raw_price=float(df["open"].iloc[i + 1]),
                             execute_time=df.index[i + 1],
+                            scale=1.0 if scale_arr is None else float(scale_arr[i]),
                         )
                         if open_result is not None:
                             cash = open_result["cash_after"]
@@ -524,6 +540,7 @@ class CodeBacktestCore:
                     side=current_target,
                     raw_price=next_open,
                     execute_time=execute_time,
+                    scale=1.0 if scale_arr is None else float(scale_arr[i]),
                 )
 
                 if open_result is not None:
@@ -595,7 +612,7 @@ class CodeBacktestCore:
             "metrics": metrics,
         }
 
-    def _open_position(self, cash, side, raw_price, execute_time):
+    def _open_position(self, cash, side, raw_price, execute_time, scale=1.0):
         if cash <= 0:
             return None
 
@@ -607,7 +624,7 @@ class CodeBacktestCore:
             raise ValueError("side 只能是 1 或 -1")
 
         entry_equity = cash
-        entry_margin = entry_equity * self.position_size
+        entry_margin = entry_equity * self.position_size * scale
         entry_notional = entry_margin * self.leverage
 
         if entry_notional <= 0:

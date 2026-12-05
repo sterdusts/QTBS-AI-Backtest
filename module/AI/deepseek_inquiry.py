@@ -9,10 +9,10 @@
 import re
 import uuid
 
-from module.AI.api_config import LANGUAGE_DISPLAY_NAMES, make_client
+from module.AI.api_config import LANGUAGE_DISPLAY_NAMES, make_client, model_for
 from module.AI.deepseek_strategy_interpreter import _clean_config_changes, _clip, _extract_json
 
-INQUIRY_MODEL = "deepseek-v4-pro"
+INQUIRY_MODEL = "deepseek-v4-pro"   # 默认值；实际调用取设置页配置（model_for("inquiry")）
 
 TABS = ("trades", "robust", "code", "params", "files")
 COMPARE_METRICS = (
@@ -203,8 +203,9 @@ def answer_inquiry(question: str, materials: list, *, history=(), language: str 
         question.strip(), materials, history=history, language=language, focus=focus, attached=attached,
         selected=selected)
     client = make_client()
+    model = model_for("inquiry")
     response = client.chat.completions.create(
-        model=INQUIRY_MODEL,
+        model=model,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -218,5 +219,5 @@ def answer_inquiry(question: str, materials: list, *, history=(), language: str 
     if choice.finish_reason == "length":
         raise ValueError("AI 的回复被长度上限截断，请把问题问得具体一些再试")
     result = parse_answer(_extract_json(choice.message.content), [m["id"] for m in materials])
-    result["model"] = INQUIRY_MODEL
+    result["model"] = model
     return result

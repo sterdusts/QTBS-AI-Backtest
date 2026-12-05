@@ -14,6 +14,8 @@ AI-Powered Natural Language Quantitative Strategy Backtesting Platform
 
 ## Agent and local research workflow
 
+See the [QTBS Agent integration guide](QTBS_AGENT_GUIDE.md) for data formats, API contracts, and front-end mappings.
+
 Start the workbench with `python -m server` and read [Agent workflow](docs/agent-workflow.md) for the complete data-to-report sequence. The shared data catalog and strategy library work with local files, built-in backtests, and reports from external engines.
 
 ## Overview
@@ -648,7 +650,7 @@ https://platform.deepseek.com/
 pip install -r requirements.txt
 ```
 
-策略库、共享数据和 Agent 回测使用同一个本地服务。见 [Agent 接入流程](docs/agent-workflow.md)、[共享数据目录](docs/data-library.md) 和 [外部报告格式](docs/strategy-library.md)。需要按需拉取时，启动命令可加 `--no-auto-update`。
+策略库、共享数据和 Agent 回测使用同一个本地服务。见 [Agent 接入流程](docs/agent-workflow.md)、[共享数据目录](docs/data-library.md) 和 [外部报告格式](docs/strategy-library.md)。默认启动按需取数。需要在启动时更新行情，可加 `--auto-update`。
 
 运行项目（新界面，http://127.0.0.1:7861）：
 

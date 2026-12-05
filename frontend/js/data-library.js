@@ -118,9 +118,12 @@ export function mountDataLibrary(container, dataset) {
       return '<li><b>' + attrs(item.name) + '</b> ' + attrs(ranges(part.ranges)) +
         (part.aggregate_to ? ' · ' + t("dataLib.aggregate", { interval: attrs(part.aggregate_to) }) : '') + '</li>';
     });
+    const claims = (resolution.waiting_on_claims || []).map(claim =>
+      '<li><b>' + attrs(claim.owner) + '</b> <bdi dir="ltr">' + attrs(ranges(claim.ranges)) + '</bdi></li>');
     result.innerHTML = '<p><b>' + attrs(title) + '</b>' + (reason ? ' · ' + attrs(reason) : '') + '</p>' +
       (entries.length ? '<ul>' + entries.join("") + '</ul>' : '') +
-      '<p>' + t("dataLib.gaps") + ' <bdi dir="ltr">' + attrs(ranges(resolution.missing)) + '</bdi></p>';
+      '<p>' + t("dataLib.gaps") + ' <bdi dir="ltr">' + attrs(ranges(resolution.missing)) + '</bdi></p>' +
+      (claims.length ? '<p>' + t("dataLib.reserved") + '</p><ul>' + claims.join("") + '</ul>' : '');
   }
 
   function pollJob(id, token, body) {

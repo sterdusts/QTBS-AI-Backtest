@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import threading
 import time
@@ -280,3 +281,147 @@ def test_pinned_source_changed_after_queuing_is_rejected(tmp_path, isolated):
         prepare_catalog_run(catalog, "def generate_signals(df):\n    return df",
                             {"symbol": "BTCUSDT", "timeframe": "1m"},
                             {"pins": pins, "start_ms": START, "end_ms": START+2*MINUTE})
+
+
+def test_batch_data_plan_reuses_versions_and_only_fetches_when_asked(tmp_path, isolated, monkeypatch):
+    spot, _ = isolated
+    write_data(spot / "BTCUSDT_1MIN_data.csv", [START + i * MINUTE for i in range(4)])
+    app = create_app(start_background=False, data_root=tmp_path / "library",
+                     library_path=tmp_path / "library.json")
+    client = TestClient(app, headers={"host": "127.0.0.1", "x-qtbs": "1"})
+    immutable = tmp_path / "managed.csv"
+    write_data(immutable, [START + i * MINUTE for i in range(4)])
+    registered = client.post("/api/data/datasets", json=manifest(immutable, storage="managed")).json()
+    query = {**KEY.__dict__, "start": START, "end": START + 4 * MINUTE}
+
+    calls = []
+    def missing(symbol, start, end, folder):
+        calls.append((symbol, start, end))
+        write_data(folder / f"{symbol}_1MIN_data.csv", range(start, end, MINUTE))
+        return (end - start) // MINUTE
+    monkeypatch.setattr("server.data_acquisition._download", missing)
+    # The second app intentionally starts after installing the provider double.
+    app = create_app(start_background=False, data_root=tmp_path / "library",
+                     library_path=tmp_path / "library.json")
+    client = TestClient(app, headers={"host": "127.0.0.1", "x-qtbs": "1"})
+    other = {**query, "symbol": "ETHUSDT"}
+    batch = {"requests": [query, other]}
+    plan = client.post("/api/data/plan", json=batch).json()
+    assert not plan["job_ids"] and not calls
+    assert [r["resolution"]["status"] for r in plan["requests"]] == ["complete", "missing"]
+    chosen = plan["requests"][0]["resolution"]
+    assert chosen["inputs"] == [{"dataset_id": registered["id"], "sha256": registered["sha256"]}]
+    chunk = chosen["parts"][0]["reads"][0]
+    assert client.get(chunk["series_url"]).text.splitlines()[0] == "timestamp,close,quote_volume"
+    assert client.get(chunk["series_url"].split("&sha256=", 1)[0] + "&sha256=wrong").status_code == 409
+    incompatible_map = client.post("/api/data/datasets", json=manifest(
+        immutable, storage="managed", columns={"close": "qav"}))
+    assert incompatible_map.status_code == 400 and "variant" in incompatible_map.json()["detail"]
+    queued = client.post("/api/data/plan", json={**batch, "acquire_missing": True}).json()
+    assert len(queued["job_ids"]) == 1 and "acquisition" not in queued["requests"][0]
+    status_url = "/api/data/acquisitions/" + queued["job_ids"][0]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        job = client.get(status_url).json()
+        if job["status"] not in {"queued", "running"}:
+            break
+        time.sleep(.01)
+    assert job["status"] == "complete", job
+    assert calls == [("ETHUSDT", START, START + 4 * MINUTE)]
+    planned = client.post("/api/data/plan", json=batch).json()
+    assert planned["status"] == "complete" and not planned["job_ids"]
+
+
+def test_external_collectors_claim_only_uncovered_unreserved_ranges(tmp_path, isolated):
+    root = tmp_path / "shared"
+    headers = {"host": "127.0.0.1", "x-qtbs": "1"}
+    a, b = [TestClient(create_app(start_background=False, data_root=root, library_path=tmp_path / "library.json"),
+                       headers=headers) for _ in range(2)]
+    key = {**KEY.__dict__, "venue": "custom-source"}
+
+    def window(i, j):
+        return {**key, "start": START + i * MINUTE, "end": START + j * MINUTE}
+
+    first = a.post("/api/data/claims", json={"window": window(0, 3), "owner": "agent-a"}).json()
+    second = b.post("/api/data/claims", json={"window": window(1, 5), "owner": "agent-b"}).json()
+    assert first["claim"]["ranges"] == [[START, START + 3 * MINUTE]]
+    assert second["claim"]["ranges"] == [[START + 3 * MINUTE, START + 5 * MINUTE]]
+    assert second["waiting_on_claims"][0]["id"] == first["claim"]["id"]
+    first_id = first["claim"]["id"]
+    assert a.put("/api/data/claims/" + first_id, json={"ttl_seconds": 3600}).json()["expires_ms"] > first["claim"]["expires_ms"]
+
+    for client, result in [(a, first), (b, second)]:
+        claim = result["claim"]
+        path = tmp_path / f"{claim['owner']}.csv"
+        write_data(path, [t for lo, hi in claim["ranges"] for t in range(lo, hi, MINUTE)])
+        assert client.post("/api/data/datasets", json=manifest(path, **key, storage="reference")).status_code == 200
+        assert client.delete("/api/data/claims/" + claim["id"]).json()["released"]
+
+    final = b.post("/api/data/plan", json={"requests": [window(0, 5)]}).json()
+    assert final["status"] == "complete" and not final["job_ids"]
+    assert len(final["requests"][0]["resolution"]["inputs"]) == 2
+    assert a.post("/api/data/claims", json={"window": window(0, 5)}).json()["status"] == "reused"
+    # Expired work is reclaimable, even if the previous process never sends DELETE.
+    old = a.post("/api/data/claims", json={"window": window(7, 8)}).json()["claim"]
+    with DataCatalog(root)._connect() as db:
+        db.execute("UPDATE download_claims SET expires=0 WHERE id=?", (old["id"],))
+    renewed = a.put("/api/data/claims/" + old["id"], json={"ttl_seconds": 15})
+    assert renewed.status_code == 404
+    assert b.post("/api/data/claims", json={"window": window(7, 8)}).json()["claim"]["id"] != old["id"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        contested = list(pool.map(lambda client: client.post(
+            "/api/data/claims", json={"window": window(9, 10)}).json(), (a, b)))
+    assert sorted(result["status"] for result in contested) == ["claimed", "waiting"]
+    assert len([result for result in contested if result["claim"]]) == 1
+
+
+
+def test_external_minute_claim_and_internal_downloader_do_not_overlap(tmp_path, isolated):
+    spot, _ = isolated
+    catalog = DataCatalog(tmp_path / "shared")
+    external, _ = catalog.reserve_download(KEY, [(START + MINUTE, START + 2 * MINUTE)], "external", 60)
+    downloaded = set()
+    calls = []
+    path = spot / "BTCUSDT_1MIN_data.csv"
+
+    def fake(symbol, start, end, folder):
+        calls.append((start, end))
+        downloaded.update(range(start, end, MINUTE))
+        write_data(path, sorted(downloaded))
+        return (end - start) // MINUTE
+
+    acquisition = DataAcquisition(catalog, downloader=fake)
+    queued = acquisition.request(KEY, START, START + 3 * MINUTE)
+    result = wait_job(acquisition, queued["job"]["id"])
+    assert result["status"] == "partial"
+    assert result["waiting_on_claims"][0]["id"] == external["id"]
+    assert calls == [(START, START + MINUTE), (START + 2 * MINUTE, START + 3 * MINUTE)]
+    file = tmp_path / "initial-external-minute.csv"
+    write_data(file, [START + MINUTE])
+    catalog.register(manifest(file))
+    catalog.release_download(external["id"])
+    assert acquisition.request(KEY, START, START + 3 * MINUTE)["status"] == "reused"
+    assert len(calls) == 2
+
+
+def test_agent_backtest_unbound_local_only_unless_auto_requested(tmp_path, isolated, monkeypatch):
+    options = []
+    def loader(*args, **kwargs):
+        options.append(kwargs.get("auto_fetch", True))
+        raise FileNotFoundError("test does not download")
+    monkeypatch.setattr("server.jobs.load_for_backtest", loader)
+    client = TestClient(create_app(start_background=False, data_root=tmp_path / "catalog",
+                                   library_path=tmp_path / "library.json"),
+                        headers={"host": "127.0.0.1", "x-qtbs": "1"})
+    request = {"title": "Local opt-in check", "code": "def generate_signals(df):\n    df['target_position'] = 0\n    return df"}
+    for config in ({}, {"data_policy": "auto"}):
+        job = client.post("/api/agent/backtests", json={**request, **config}).json()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = client.get(job["job_url"]).json()
+            if status["status"] == "error":
+                break
+            time.sleep(.015)
+        assert status["status"] == "error" and "test does not download" in status["error"]
+    assert options == [False, True]

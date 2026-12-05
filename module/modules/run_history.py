@@ -10,6 +10,7 @@ JSON 严格合法（inf/NaN 归一为 null），方便将来任何前端/脚本�
 """
 
 import gzip
+import hashlib
 import json
 import math
 import numbers
@@ -50,6 +51,7 @@ OPTIONAL_RECORD_FIELDS = (
     "audit",     # 二次审核结果（module/analysis/result_audit.py）
     "drawdown_series",  # [[unix seconds, conservative drawdown pct], ...]
     "series_original_count",
+    "benchmark_series",  # [[unix秒, 买入持有权益 | null], ...]，与 equity_series 逐点对齐（同样降采样）
 )
 
 
@@ -126,7 +128,8 @@ def build_run_record(
     for key, value in (extra or {}).items():
         if key not in OPTIONAL_RECORD_FIELDS or value is None:
             continue
-        if key == "equity_series":
+        if key in ("equity_series", "benchmark_series"):
+            # 两条序列等长，同一个降采样取同样的下标，抽完仍逐点对齐
             value = _downsample(value, _MAX_STORED_EQUITY_SERIES)
         if key == "drawdown_series":
             value = sample_drawdown(value)
@@ -163,7 +166,7 @@ def update_run_record(path, update):
         return record
 
 
-def save_managed_run(record, output_dir, *, equity, trades, fills=None):
+def save_managed_run(record, output_dir, *, equity, trades, fills=None, portfolio=None):
     """Publish complete detail files before publishing the workbench's summary JSON."""
     filename = build_timestamped_filename("run", ".json")
     stem = filename[:-5]
@@ -174,6 +177,8 @@ def save_managed_run(record, output_dir, *, equity, trades, fills=None):
         details = {"equity": equity, "trades": trades}
         if fills is not None:
             details["fills"] = fills
+        if portfolio is not None:
+            details["portfolio"] = portfolio
         for key, value in details.items():
             name = f"{stem}_{key}.json.gz"
             path = os.path.join(output_dir, name)
@@ -182,6 +187,9 @@ def save_managed_run(record, output_dir, *, equity, trades, fills=None):
                 json.dump(_json_safe(value), stream, ensure_ascii=False, default=str, allow_nan=False)
             artifacts[key] = name
         record["artifacts"] = artifacts
+        if portfolio is not None:
+            with open(os.path.join(output_dir, artifacts["portfolio"]), "rb") as stream:
+                record["portfolio_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
         return save_run_record(record, file_path=record_path)
     except Exception:
         for path in written:

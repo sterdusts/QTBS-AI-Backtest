@@ -93,19 +93,19 @@ def _signals_v1(strategy_func, df):
         if name not in out.columns:
             return None
         return pd.to_numeric(out[name].reindex(df.index), errors="coerce").to_numpy(dtype=float)
-    return target, column("stop_loss_price"), column("take_profit_price")
+    return target, column("stop_loss_price"), column("take_profit_price"), column("position_scale")
 
 
 def check_engine_match_v1(df, signals, result, engine, funding):
     from validation.clean_room_engine import run_single_reference
-    target, stops, takes = signals
+    target, stops, takes, scales = signals
     ref = run_single_reference(
         df, target.to_numpy(),
         initial_cash=engine.initial_cash, fee_rate=engine.fee_rate, slippage=engine.slippage,
         leverage=engine.leverage, position_size=engine.position_size,
         maintenance_margin_rate=engine.maintenance_margin_rate, liquidation_fee_rate=engine.liquidation_fee_rate,
         enable_liquidation=engine.enable_liquidation, stop_on_liquidation=engine.stop_on_liquidation,
-        funding_rates=funding, stop_prices=stops, take_prices=takes,
+        funding_rates=funding, stop_prices=stops, take_prices=takes, position_scales=scales,
     )
     final = result["metrics"]["final_equity"]
     prod_trades, ref_trades = result["trades"], ref["trades"]
@@ -143,9 +143,31 @@ def check_engine_match_v2(data, result, engine, raw_weights, *, funding_on, reba
     params = dict(final=metrics["final_equity"], ref_final=ref_final)
     actual = np.asarray([row["equity_close"] for row in result["equity_curve"]], dtype=float)
     expected = ref["equity_close"]
-    matches = (actual.shape == expected.shape and np.isclose(actual, expected, rtol=1e-9, atol=1e-7).all()
-               and _close(metrics["final_equity"], ref_final))
-    return _check("engine_match", "passed" if matches else "failed", **params)
+    problems = []
+    if (actual.shape != expected.shape or not np.isclose(actual, expected, rtol=1e-9, atol=1e-7).all()
+            or not _close(metrics["final_equity"], ref_final)):
+        problems.append("equity_series")
+
+    def same_rows(current, reference, identifiers, values):
+        if len(current) != len(reference):
+            return False
+        for left, right in zip(current, reference):
+            if any(left.get(k) != right[k] for k in identifiers):
+                return False
+            for key in values:
+                observed, target = left.get(key), right[key]
+                if observed is None and target is None:
+                    continue
+                if not _close(observed, target, rel=1e-9, abs_floor=1e-8):
+                    return False
+        return True
+
+    if not same_rows(result.get("fills") or [], ref["fills"], ("time", "symbol", "side", "action"),
+                     ("qty", "price", "raw_price", "fee", "realized_pnl")):
+        problems.append("fills")
+    if not same_rows(result.get("exposure_curve") or [], ref["exposure_curve"], ("time",), data.keys()):
+        problems.append("exposure")
+    return _check("engine_match", "failed" if problems else "passed", problems=problems or None, **params)
 
 
 def check_ledger(result, initial_cash, version):
@@ -225,7 +247,7 @@ def check_fills(df, trades, slippage, signals=None):
         else:   # 止损 / 止盈 / 强平：成交价在当根 [low, high] 内（跳空按开盘价也在区间内）
             ok = low[xi] - 1e-9 * abs(low[xi]) <= float(raw) <= h[xi] + 1e-9 * abs(h[xi])
         if ok and signals is not None and reason in ("stop_loss", "take_profit"):
-            targets, stops, takes = signals
+            targets, stops, takes, _ = signals
             levels = stops if reason == "stop_loss" else takes
             side = {"long": 1, "short": -1}.get(t.get("side"))
             ok = (xi > 0 and side is not None and levels is not None
@@ -240,7 +262,7 @@ def check_fills(df, trades, slippage, signals=None):
 
 
 def check_stop_side(df, signals):
-    target, stops, takes = signals
+    target, stops, takes, _ = signals
     if stops is None and takes is None:
         return _check("stop_side", "skipped", reason="no trigger columns")
     close = df["close"].to_numpy(dtype=float)

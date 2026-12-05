@@ -39,21 +39,28 @@ export function popover(anchor, content, onMount, { cls = "", align = "start" } 
   el.className = cls ? `popover ${cls}` : "popover";
   el.innerHTML = content;
   document.body.appendChild(el);
-  const r = anchor.getBoundingClientRect();
-  const pw = el.offsetWidth, ph = el.offsetHeight;
   const rtl = document.documentElement.dir === "rtl";
   const atEnd = (align === "end") !== rtl;
-  let left = Math.min(atEnd ? r.right - pw : r.left, window.innerWidth - pw - 12);
-  let top = r.bottom + 6;
-  if (top + ph > window.innerHeight - 12) top = Math.max(12, r.top - ph - 6);
-  el.style.left = `${Math.max(12, left)}px`;
-  el.style.top = `${top}px`;
+  // 内容会变（表单里随输入出现的提示），尺寸一变就重新摆放：放在锚点上方时底边贴住锚点往上长，不会顶出窗口
+  const place = () => {
+    if (!anchor.isConnected) return;
+    const r = anchor.getBoundingClientRect();
+    const pw = el.offsetWidth, ph = el.offsetHeight;
+    const left = Math.min(atEnd ? r.right - pw : r.left, window.innerWidth - pw - 12);
+    let top = r.bottom + 6;
+    if (top + ph > window.innerHeight - 12) top = Math.max(12, r.top - ph - 6);
+    el.style.left = `${Math.max(12, left)}px`;
+    el.style.top = `${top}px`;
+  };
+  place();
+  const ro = typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
+  ro?.observe(el);
 
   const onDown = (e) => { if (!el.contains(e.target) && !anchor.contains(e.target)) closePopover(); };
   const onKey = (e) => { if (e.key === "Escape") closePopover(); };
   setTimeout(() => document.addEventListener("pointerdown", onDown), 0);
   document.addEventListener("keydown", onKey);
-  openPop = { el, cleanup: () => { el.remove(); document.removeEventListener("pointerdown", onDown); document.removeEventListener("keydown", onKey); } };
+  openPop = { el, cleanup: () => { ro?.disconnect(); el.remove(); document.removeEventListener("pointerdown", onDown); document.removeEventListener("keydown", onKey); } };
   onMount?.(el);
   el.querySelector("input,select,button")?.focus();
   return el;

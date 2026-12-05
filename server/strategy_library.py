@@ -1,4 +1,5 @@
 """Persistent filesystem references and write destinations for the workbench."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import threading
 from uuid import uuid4
 
 from module.modules.run_history import _replace_with_retry
-from server.record_import import STUDY, describe_file, describe_study, project_reports, report_summary
+from server.record_import import ReportFile, STUDY, describe_file, describe_study, project_reports, report_summary, single_file_reports
 
 
 def _path(value):
@@ -90,7 +91,7 @@ class StrategyLibrary:
         if kind == "folder" and path.is_dir():
             return path
         if kind == "file" and path.suffix.lower() == ".json" and path.is_file():
-            describe_file(path)
+            single_file_reports(path)
             return path
         raise ValueError("请选择存在的目录或符合格式的回测 JSON。")
 
@@ -101,14 +102,23 @@ class StrategyLibrary:
                 return source
         raise KeyError(source_id)
 
-    def add_source(self, kind, value):
+    def add_source(self, kind, value, *, publication=None, publication_checks=()):
         path = self._validate_source(kind, value)
         with self._lock:
             state = self._read()
             for source in state["sources"]:
                 if Path(source["path"]) == path:
+                    if publication is not None and source.get("publication") != publication:
+                        if source.get("publication") is not None:
+                            raise ValueError("原发布记录已锁定，请用新的报告文件名发布新版本。")
+                        source["publication"] = publication
+                        source["publication_checks"] = publication_checks
+                        self._write(state)
                     return self._describe(source)
             source = {"id": uuid4().hex, "kind": kind, "path": str(path), "title": path.name or str(path)}
+            if publication is not None:
+                source["publication"] = publication
+                source["publication_checks"] = publication_checks
             state["sources"].append(source)
             self._write(state)
             return self._describe(source)
@@ -139,7 +149,19 @@ class StrategyLibrary:
         if source["missing"]:
             return {}
         if source["kind"] == "file":
-            return {"file": describe_file(path)}
+            publication = source.get("publication")
+            if publication and "reports" in publication:
+                return {
+                    identifier: ReportFile(path, saved["title"], saved["kind"], saved["phase"],
+                                           publication=saved["fingerprints"], publication_checks=tuple(saved["checks"]),
+                                           format_hint=saved["format_hint"])
+                    for identifier, saved in publication["reports"].items()
+                }
+            return {
+                identifier: replace(entry, publication=publication,
+                                    publication_checks=tuple(source.get("publication_checks", ())))
+                for identifier, entry in single_file_reports(path).items()
+            }
         standard = project_reports(path)
         if standard is not None:
             return standard

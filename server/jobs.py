@@ -35,6 +35,7 @@ from module.Strategy.strategy_loader import save_strategy_code_audit
 
 from server import market, records, robustness_view
 from server.catalog_backtest import prepare_catalog_run
+from server.portfolio_report import from_engine, summarize_portfolio
 from server.data_catalog import DatasetKey, native_id
 from server.i18n import msg
 
@@ -400,7 +401,8 @@ class JobManager:
                         pd.to_datetime(index[0], utc=True) != lo or pd.to_datetime(index[-1], utc=True) != hi):
                     raise ValueError("本地行情无法还原原报告的输入窗口和 K 线数量。")
             else:
-                prepared = load_for_backtest(code, cfg["symbol"], cfg["timeframe"], cfg["start"], cfg["end"])
+                options = {"auto_fetch": False} if p.get("local_only") else {}
+                prepared = load_for_backtest(code, cfg["symbol"], cfg["timeframe"], cfg["start"], cfg["end"], **options)
             run = run_prepared(prepared, engine_params, min_klines=100)
         except InsufficientKlinesError as e:
             raise JobError("too_few_bars", n=e.kline_count)
@@ -435,7 +437,7 @@ class JobManager:
             "input_end": run["actual_end"], "input_kline_count": run["kline_count"],
             "kline_count": run["equity_count"], "terminated_early": run["terminated_early"],
             "initial_cash": cfg["initial_cash"], "price_fingerprints": price_fingerprints,
-            "drawdown_basis": "intrabar_envelope",
+            "drawdown_basis": "intrabar_envelope", "return_basis": "simple_no_flows",
             "leverage": cfg["leverage"], "effective_leverage": cfg["effective_leverage"],
             "position_size_percent": cfg["position_size_percent"],
             "fee_rate_percent": cfg["fee_rate_percent"], "slippage_percent": cfg["slippage_percent"],
@@ -450,6 +452,21 @@ class JobManager:
             {"dataset_id": native_id(key), "symbol": key.symbol, "kind": key.kind,
              "interval": cfg["timeframe"], "mutable": True} for key in data_keys
         ]
+        benchmark_return = _buy_and_hold(prepared, display_index) if len(display_index) else None
+        # 买入持有的权益序列，与 equity_series 逐点对齐（报告的持有线和「策略 / 持有」倍数用；
+        # 本地 K 线之后被改动、或图上 K 线被抽样时，前端也能画出和这次回测同一份价格的持有线）
+        benchmark_series = market.hold_series(prepared, [t for t, _ in series], cfg["initial_cash"]) \
+            if benchmark_return is not None else []
+        portfolio = None
+        if binding or run["route_version"] == 2 or p.get("factors"):
+            try:
+                portfolio = from_engine(prepared, run, params, benchmark_return)
+                if p.get("factors"):
+                    portfolio["factors"] = p["factors"]
+                summarize_portfolio(portfolio, series, params)
+            except (ValueError, ArithmeticError) as e:
+                raise JobError("backtest_failed", e=f"组合报告与原始回测不一致：{e}") from e
+
         record = run_history.build_run_record(
             prompt=p.get("description") or "", strategy_code=code, market="crypto", params=params,
             metrics=metrics, chart_file=None, timestamp_utc=ts_now,
@@ -459,7 +476,7 @@ class JobManager:
                 "thread_id": p.get("thread_id"), "thread_title": p.get("thread_title"),
                 "turn_text": p.get("turn_text"), "rules": p.get("rules"), "review": review,
                 "equity_series": series, "drawdown_series": risk_series, "series_original_count": len(curve),
-                "bh_return_pct": _buy_and_hold(prepared, display_index) if len(display_index) else None,
+                "bh_return_pct": benchmark_return, "benchmark_series": benchmark_series or None,
                 "robustness_pending": True, "data_sources": data_sources, "lineage": p.get("lineage"),
             },
         )
@@ -470,7 +487,7 @@ class JobManager:
         output_dir = destination or records.runs_dir()
         os.makedirs(output_dir, exist_ok=True)
         path = run_history.save_managed_run(record, output_dir, equity=curve, trades=result.get("trades", []),
-                                            fills=result.get("fills"))
+                                            fills=result.get("fills"), portfolio=portfolio)
         job.run_id = records.run_id_of(path)
         records.INFLIGHT[job.run_id] = {"done": 0, "total": None}
         return path, prepared, engine_params, run
